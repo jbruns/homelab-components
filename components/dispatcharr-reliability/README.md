@@ -1,0 +1,200 @@
+# dispatcharr-reliability
+
+Reliability data for [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) and the Providers behind it, plus a
+weekly Reliability Report posted to Discord. One process does three jobs:
+
+1. **Exporter.** It reads Dispatcharr's API every `REFRESH_INTERVAL` and serves `/metrics` with what Prometheus
+   cannot otherwise see:
+   - Channels with their Sources, Providers and guide data
+   - event Channels (the ones Dispatcharr creates automatically)
+   - each Provider's catalogue status and expiry
+   - each Guide Source's status
+2. **Event receiver.** Dispatcharr Connect posts each channel, M3U and EPG event to `/events/<type>`. The component
+   counts these events by Provider and Channel.
+3. **Reporter.** Every week at `REPORT_WEEKDAY`/`REPORT_HOUR` local time, it reads the past week from Prometheus and
+   posts the report to a Discord webhook.
+
+A **Provider** is an M3U account that supplies live TV under a subscription. A **Source** is one stream on a Channel,
+and a Channel plays its Sources in rank order.
+
+## Why
+
+Dispatcharr's community exporter plugin publishes only current state. It has no counters for failovers, buffering
+or connection errors, and nothing for a Channel nobody is watching. It does not say which Provider each Source
+belongs to, or which Channels have no Sources or no guide data. Dispatcharr records failovers, buffering and errors
+as System Events, but keeps only the last 100 (by default) and shows them only to admins. Its Connect integrations
+can push each event as it happens. No upstream or community tool turns these into per-Provider reliability over a
+week, or reports it.
+
+## Retire when
+
+Dispatcharr or its exporter plugin ships Provider-level reliability history (counters of failovers, buffering and
+connection errors by Provider) or scheduled reliability reports.
+
+## Configuration
+
+| Variable | Default | Description |
+|---|---|---|
+| `DISPATCHARR_URL` | `http://dispatcharr:9191` | Base URL of Dispatcharr. |
+| `DISPATCHARR_API_KEY` | `required` | API key of a standard-level Dispatcharr user (`X-API-Key`). |
+| `PROVIDERS` | (empty) | Comma-separated M3U account names that are Providers. Empty: every account except Dispatcharr's built-in `custom`. |
+| `WEBHOOK_SECRET` | `required` | Value every Connect delivery must send in its `X-Webhook-Secret` header. |
+| `PORT` | `9105` | Port serving `/metrics`, `/healthz` and `/events/<type>`. |
+| `TIMEOUT` | `10` | Seconds to wait for Dispatcharr, Prometheus and Discord. |
+| `REFRESH_INTERVAL` | `600` | Seconds between reads of Dispatcharr's API. |
+| `REPORT_ENABLED` | `true` | Send the weekly report from the running process. |
+| `PROMETHEUS_URL` | `http://prometheus:9090` | Prometheus holding the recording rules below and this component's metrics. |
+| `TZ` | `UTC` | Time zone for the report's week, its schedule and its times. |
+| `REPORT_WEEKDAY` | `0` | Day to send the report, 0 = Monday. The week reported ends at local midnight starting that day. |
+| `REPORT_HOUR` | `8` | Local hour to send the report. |
+| `REPORT_RETRY_MINUTES` | `15` | Minutes to wait before retrying a failed send. |
+| `DISCORD_WEBHOOK_FILE` | `/run/secrets/discord_webhook` | File holding the Discord webhook URL. |
+| `GRAFANA_URL` | (empty) | Dashboard URL the report links to, with the week's `from`/`to` added. Empty: no link. |
+| `LOW_VIEWING_HOURS` | `2` | Below this many watched hours a Provider is marked "too little viewing to judge". |
+| `COVERAGE_PARTIAL` | `0.95` | Below this share of the week covered by data, the report is flagged partial. |
+| `EVENT_MIN_MINUTES` | `20` | Shortest watched window that counts as an Event. |
+| `EVENT_HEALTHY_MIN` | `0.95` | An Event less healthy than this goes on the worklist. |
+| `EXPIRY_WARN_DAYS` | `14` | A Provider expiring within this many days goes on the worklist. |
+| `GUIDE_ERROR_HOURS` | `24` | A Guide Source in error longer than this in the week goes on the worklist. |
+| `WORKLIST_MAX` | `5` | Most actions listed. The rest are counted by kind. |
+
+## Metrics
+
+| Metric | Description |
+|---|---|
+| `dispatcharr_reliability_up` | 1 if the last API read succeeded. |
+| `dispatcharr_reliability_last_refresh_timestamp_seconds` | When the API was last read successfully. |
+| `dispatcharr_reliability_channel_info{channel_uuid,channel_number,channel_name,channel_group,event}` | Each Channel. `event="1"` for an auto-created event Channel. |
+| `dispatcharr_reliability_channel_sources{channel_uuid}` | Sources on the Channel. 0 = Unsourced. |
+| `dispatcharr_reliability_channel_providers{channel_uuid}` | Distinct Providers among its Sources. |
+| `dispatcharr_reliability_channel_other_sources{channel_uuid}` | Sources from accounts that are not Providers. Single-Provider: providers 1, other 0. |
+| `dispatcharr_reliability_channel_guide_assigned{channel_uuid}` | 1 if guide data is assigned. |
+| `dispatcharr_reliability_channel_guide_programs{channel_uuid,guide_source}` | Guide programs not yet ended within the next day. |
+| `dispatcharr_reliability_live_program{channel_uuid,title}` | The live program airing now, by the guide. |
+| `dispatcharr_reliability_provider_status{provider,status}` | 1 for the Provider's current M3U refresh status. |
+| `dispatcharr_reliability_provider_streams{provider}` | Streams the Provider lists. |
+| `dispatcharr_reliability_provider_expiry_timestamp_seconds{provider}` | Earliest subscription expiry. |
+| `dispatcharr_reliability_guide_source_status{guide_source,status}` | 1 for the Guide Source's current status. |
+| `dispatcharr_reliability_guide_source_updated_timestamp_seconds{guide_source}` | When it last changed state. |
+| `dispatcharr_reliability_guide_source_channels{guide_source}` | Channels whose guide data comes from it. |
+| `dispatcharr_reliability_events_total{event,provider,guide_source,channel_uuid,channel_name,reason}` | Pushed events, counted against the party they blame (below). |
+| `dispatcharr_reliability_events_dropped_total{reason}` | Deliveries not counted: `unauthorized`, `unknown_event`, `malformed`. |
+| `dispatcharr_reliability_last_report_timestamp_seconds` | When the last report was sent. |
+| `dispatcharr_reliability_last_report_success` | 1 if the last attempt succeeded. |
+
+Each event counts against the party it blames:
+- `channel_failover` and `stream_switch`: the Provider switched *away from* (`previous_provider_name`).
+- Any other channel event: the Provider playing (`provider_name`).
+- `m3u_*`: its account. `epg_*`: its Guide Source.
+
+`reason` is the event's `error_type` or `reason`. Stream URLs carry Provider credentials and are never read or logged.
+
+## Events from Dispatcharr Connect
+
+Dispatcharr's webhook integration posts an event's details without its type. Form-encoded is the default; JSON is
+used when a payload template renders JSON. So each event type needs its own integration whose URL names the type.
+For each of `channel_start`, `channel_stop`, `channel_buffering`, `channel_failover`, `channel_reconnect`,
+`channel_error`, `stream_switch`, `m3u_refresh`, `m3u_error`, `epg_refresh` and `epg_error`:
+
+1. Create a `webhook` integration (needs a Dispatcharr admin) with URL
+   `http://<this component>:9105/events/<event>` and header `X-Webhook-Secret: <WEBHOOK_SECRET>`.
+2. Subscribe it to that event, with no payload template.
+
+Dispatcharr makes one POST per event, with a 10-second timeout and no retry. An event sent while this component is
+down is lost, so count this component's uptime in the data coverage rule below.
+
+## Recording rules the report reads
+
+The consuming Prometheus defines these from the exporter plugin's metrics, and from its own container and Probe
+metrics. Each per-Channel rule carries `channel_uuid`, `channel_number`, `channel_name` and `provider` (the exporter's
+M3U account label). Each is 1 or 0 while the Channel is live with at least one viewer, and absent otherwise. The
+report counts minutes by summing a rule at a one-minute step (`sum_over_time(rule[<range>:60s])`), so a dashboard
+that sums the same rules shows the same figures.
+
+| Rule | Meaning |
+|---|---|
+| `channel:dispatcharr_watched:bool` | The Channel is live with at least one viewer. |
+| `channel:dispatcharr_buffering:bool` | Watched and in the `buffering` state. |
+| `channel:dispatcharr_slow:bool` | Watched and ffmpeg below 0.95x real time. |
+| `channel:dispatcharr_healthy:bool` | Watched, not buffering and not slow. |
+| `channel:dispatcharr_on_backup:bool` | Watched and playing a Source other than its first (`stream_index > 0`). |
+| `channel:dispatcharr_healthy_on_backup:bool` | Healthy and on a backup. |
+| `provider:dispatcharr_connection_usage:ratio{provider}` | Connections in use over the Provider's limit (Providers with a limit). |
+| `dispatcharr:reliability_coverage:bool` | 1 while both the exporter plugin's scrape and this component are up. |
+| `dispatcharr:uptime:bool` | Dispatcharr's Uptime. |
+| `dispatcharr:memory_usage:ratio` | Dispatcharr's memory working set over its limit. |
+| `dispatcharr:start_time:seconds` | Dispatcharr's container start time. A change is a restart. |
+
+## The report
+
+Sections, in order:
+
+1. **Headline:** data coverage, flagged partial below `COVERAGE_PARTIAL`; Dispatcharr's Availability, restarts and
+   peak memory.
+2. **Providers:** one line per Provider, ranked worst first by unhealthy minutes per watched hour. Each line shows:
+   - watched hours and healthy share, with the 4-week baseline
+   - buffering and slow minutes
+   - failovers away and connect failures
+   - peak connection use and minutes at the limit
+   - refresh-error minutes, and the stream count with its change over the week
+   - expiry, and its Guide Source (the one with the Provider's name)
+3. **Events:** each watched window of at least `EVENT_MIN_MINUTES` on an event Channel, or during a live program.
+   - Windows on several Channels whose times touch (within 5 minutes) and whose titles match are one Event, judged
+     as watched.
+   - Moving between those Channels counts as a manual switch.
+   - Titles that don't match stay separate Events.
+4. **Guide Sources:** status, hours in error, worst staleness, and how many of its Channels have upcoming programs.
+5. **Worklist:** at most `WORKLIST_MAX` actions, ranked by the watched minutes they affect:
+   - expiry, and minutes at the connection limit
+   - reordering the Sources of a Channel that played its backup more, or more healthily, than its first Source over
+     4 weeks
+   - Events below `EVENT_HEALTHY_MIN`
+   - watched Single-Provider Channels, Unsourced Channels, and Channels without guide data
+   - Guide Sources in error
+
+   Event Channels are exempt from the Unsourced, Single-Provider and guide rules.
+
+A week where nothing went wrong posts one all-clear line. A report spans as many messages as Discord's limits need:
+10 embeds and 6,000 characters per message, and 4,096 per description.
+
+On start, the process reads `dispatcharr_reliability_last_report_timestamp_seconds` back from Prometheus, so a
+restart does not send the same week twice. Alert on that timestamp growing older than 8 days, or on
+`dispatcharr_reliability_last_report_success == 0`.
+
+## Commands
+
+```sh
+python -m dispatcharr_reliability                     # serve, refresh, receive events, send weekly
+python -m dispatcharr_reliability healthcheck         # exit 0 if /healthz answers
+python -m dispatcharr_reliability report              # print last week's Discord messages
+python -m dispatcharr_reliability report --format data --week-ending 2026-11-30   # the figures as JSON
+python -m dispatcharr_reliability report --send       # send last week's report now
+```
+
+## Healthcheck
+
+`healthcheck` exits 0 when the process answers on its own `/healthz`, which never calls an upstream. The image
+declares it as its `HEALTHCHECK`; Compose should declare the same one (the Baseline):
+
+```yaml
+healthcheck:
+  test: ["CMD", "/usr/bin/python3", "-m", "dispatcharr_reliability", "healthcheck"]
+```
+
+## Upstreams
+
+| Upstream | Pinned in | Contract |
+|---|---|---|
+| Dispatcharr | [`upstreams.yaml`](upstreams.yaml) | Every endpoint below answers a standard-level API key, with the fields used. System Events are admin-only. A webhook integration with a header can subscribe to each counted event. |
+
+The component reads these endpoints, all at standard level, as verified against Dispatcharr 0.34.1:
+- `/api/channels/channels/`: `uuid`, `streams`, `auto_created`, `effective_*`
+- `/api/channels/groups/`
+- `/api/channels/streams/?page_size=1000&page=N`: `m3u_account`
+- `/api/m3u/accounts/`: `status`, `earliest_expiration`
+- `/api/epg/sources/`: `status`, `updated_at`
+- `/api/epg/epgdata/`: `epg_source`, `tvg_id`
+- `/api/epg/grid/`: programs from the previous hour to the next 24 hours, keyed by `tvg_id`, with `is_live`
+
+Dispatcharr deletes an auto-created Channel once its Provider drops the Source. Prometheus keeps the Channel's series
+from while it existed, which is how the report still names it.

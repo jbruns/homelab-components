@@ -1,0 +1,13 @@
+# Upstreams this Component calls. Contract Tests start each one from its pinned image; Renovate bumps the pin
+# (and that PR's Contract Tests gate it). The weekly Canary tries the newest stable tag of the same shape.
+# Fields are documented in components/_template/upstreams.yaml.
+upstreams:
+  dispatcharr:
+    image: ghcr.io/dispatcharr/dispatcharr:0.34.1@sha256:3716ebb0aba133fe8b3d311505dc49966b7fddff742d9ab710ccd19d04658195
+    port: 9191
+    ready_path: /api/core/version/
+    volumes: [/data]
+    env:
+      DISPATCHARR_ENV: aio
+      REDIS_HOST: localhost
+      CELERY_BROKER_URL: redis://localhost:6379/0
