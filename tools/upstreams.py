@@ -22,6 +22,7 @@ class Upstream:
     env: dict = field(default_factory=dict)
     ready_path: str = "/"
     privileged: bool = False
+    volumes: tuple = ()  # container paths that get an empty anonymous volume, removed with the container
 
     @property
     def image(self):
@@ -47,6 +48,7 @@ def load_upstreams(component_dir):
                 env={k: str(v) for k, v in (spec.get("env") or {}).items()},
                 ready_path=spec.get("ready_path", "/"),
                 privileged=bool(spec.get("privileged", False)),
+                volumes=tuple(str(v) for v in spec.get("volumes") or ()),
             )
         )
     return upstreams
