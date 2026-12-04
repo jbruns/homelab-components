@@ -12,7 +12,7 @@ HELP = {
     "channel_providers": ("gauge", "Distinct Providers among the Channel's Sources."),
     "channel_other_sources": ("gauge", "Sources on the Channel from accounts that are not Providers."),
     "channel_guide_assigned": ("gauge", "1 if the Channel has guide data assigned."),
-    "channel_guide_programs": ("gauge", "Guide programs on the Channel that have not ended, within the next day."),
+    "channel_guide_programs": ("gauge", "Guide programs on the Channel that have not ended, within GUIDE_DAYS."),
     "live_program": ("gauge", "The live program airing now on the Channel, by the guide."),
     "provider_status": ("gauge", "1 for the Provider's current M3U refresh status."),
     "provider_streams": ("gauge", "Streams the Provider currently lists."),

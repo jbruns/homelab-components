@@ -17,6 +17,8 @@ BUFFERING = "channel:dispatcharr_buffering:bool"
 SLOW = "channel:dispatcharr_slow:bool"
 ON_BACKUP = "channel:dispatcharr_on_backup:bool"
 HEALTHY_ON_BACKUP = "channel:dispatcharr_healthy_on_backup:bool"
+ON_NEXT = "channel:dispatcharr_on_next:bool"
+HEALTHY_ON_NEXT = "channel:dispatcharr_healthy_on_next:bool"
 CONNECTION_USAGE = "provider:dispatcharr_connection_usage:ratio"
 COVERAGE = "dispatcharr:reliability_coverage:bool"
 UPTIME = "dispatcharr:uptime:bool"
@@ -48,6 +50,8 @@ CONNECT_FAILURES = ("connection_failed", "connection_exception")
 class Settings:
     low_viewing_hours: float = 2.0
     coverage_partial: float = 0.95
+    # Below this share of the week covered, the report is one "no data" line instead of figures.
+    coverage_empty: float = 0.1
     event_min_minutes: int = 20
     # A watched window continues across a gap this short; a viewer moving Channels within this gap is a switch.
     window_gap_minutes: int = 2
@@ -132,15 +136,13 @@ def providers(prom, start, end, settings):
     base_start = start - BASELINE_WEEKS * week
     baseline = {
         key: _by(_sum_minutes(prom, rule, base_start, start, BASELINE_STEP), "provider")
-        for key, rule in (("watched", WATCHED), ("healthy", HEALTHY))
+        for key, rule in (("watched", WATCHED), ("healthy", HEALTHY), ("buffering", BUFFERING), ("slow", SLOW))
     }
-    failovers, connect_failures = {}, {}
-    for labels, increase in counter_increases(prom, start, end):
-        provider = labels.get("provider", "")
-        if labels.get("event") == "channel_failover":
-            failovers[provider] = failovers.get(provider, 0) + increase
-        elif labels.get("event") == "channel_error" and labels.get("reason") in CONNECT_FAILURES:
-            connect_failures[provider] = connect_failures.get(provider, 0) + increase
+    failovers, connect_failures = _provider_events(counter_increases(prom, start, end))
+    # The events rule is recorded once a minute, so summing its samples over the 4 weeks is their total.
+    baseline["failovers"], baseline["connect_failures"] = _provider_events(
+        prom.query(f"sum_over_time({EVENTS}[{BASELINE_WEEKS * week}s])", start)
+    )
     peak = {
         lbl.get("provider"): v for lbl, v in prom.query(f"max_over_time({CONNECTION_USAGE}[{week}s:{MINUTE}s])", end)
     }
@@ -155,11 +157,23 @@ def providers(prom, start, end, settings):
     }
     expiry = {lbl.get("provider"): v for lbl, v in prom.query(f"last_over_time({PROVIDER_EXPIRY}[86400s])", end)}
 
+    def per_hour(watched, buffering, slow, failovers_away, connect_failures):
+        if not watched:
+            return None
+        hours = watched / 60
+        return {
+            "buffering_minutes": round(buffering / hours, 4),
+            "slow_minutes": round(slow / hours, 4),
+            "failovers_away": round(failovers_away / hours, 4),
+            "connect_failures": round(connect_failures / hours, 4),
+        }
+
     rows = []
     for name in names:
         watched = figures["watched"].get(name, 0)
         healthy = figures["healthy"].get(name, 0)
         streams = streams_end.get(name)
+        b = {key: values.get(name, 0) for key, values in baseline.items()}
         rows.append(
             {
                 "name": name,
@@ -169,7 +183,17 @@ def providers(prom, start, end, settings):
                 "slow_minutes": round(figures["slow"].get(name, 0)),
                 "healthy_share": _share(healthy, watched),
                 "unhealthy_per_hour": round((watched - healthy) / (watched / 60), 4) if watched else None,
-                "baseline_healthy_share": _share(baseline["healthy"].get(name, 0), baseline["watched"].get(name, 0)),
+                "baseline_healthy_share": _share(b["healthy"], b["watched"]),
+                "per_hour": per_hour(
+                    watched,
+                    figures["buffering"].get(name, 0),
+                    figures["slow"].get(name, 0),
+                    failovers.get(name, 0),
+                    connect_failures.get(name, 0),
+                ),
+                "baseline_per_hour": per_hour(
+                    b["watched"], b["buffering"], b["slow"], b["failovers"], b["connect_failures"]
+                ),
                 "failovers_away": round(failovers.get(name, 0)),
                 "connect_failures": round(connect_failures.get(name, 0)),
                 "peak_connection_usage": peak.get(name),
@@ -185,6 +209,18 @@ def providers(prom, start, end, settings):
         )
     rows.sort(key=lambda r: (r["low_viewing"], -(r["unhealthy_per_hour"] or 0), r["name"]))
     return rows
+
+
+def _provider_events(rows):
+    """({provider: failovers away}, {provider: connect failures}) from [(labels, count)] of the events rule."""
+    failovers, connect_failures = {}, {}
+    for labels, count in rows:
+        provider = labels.get("provider", "")
+        if labels.get("event") == "channel_failover":
+            failovers[provider] = failovers.get(provider, 0) + count
+        elif labels.get("event") == "channel_error" and labels.get("reason") in CONNECT_FAILURES:
+            connect_failures[provider] = connect_failures.get(provider, 0) + count
+    return failovers, connect_failures
 
 
 def _minutes_by_channel(prom, rule, start, end):
@@ -437,21 +473,23 @@ def worklist(prom, start, end, data, settings):
             ("healthy", HEALTHY),
             ("backup", ON_BACKUP),
             ("healthy_backup", HEALTHY_ON_BACKUP),
+            ("next", ON_NEXT),
+            ("healthy_next", HEALTHY_ON_NEXT),
         )
     }
     for uuid in sorted(regular):
-        total, backup = long["watched"].get(uuid, 0), long["backup"].get(uuid, 0)
+        total, backup, nxt = (long[k].get(uuid, 0) for k in ("watched", "backup", "next"))
         primary = total - backup
         primary_share = _share(long["healthy"].get(uuid, 0) - long["healthy_backup"].get(uuid, 0), primary)
-        backup_share = _share(long["healthy_backup"].get(uuid, 0), backup)
-        worse = primary_share is not None and backup_share is not None and primary_share < backup_share - 0.05
-        if total >= settings.reorder_min_minutes and backup and (backup > primary or worse):
+        next_share = _share(long["healthy_next"].get(uuid, 0), nxt)
+        worse = primary_share is not None and next_share is not None and primary_share < next_share - 0.05
+        if total >= settings.reorder_min_minutes and nxt and (nxt > primary or worse):
             add(
                 "reorder_sources",
                 name[uuid],
-                backup,
-                f"Reorder the Sources on {name[uuid]}: it played a backup for {round(backup)} of {round(total)} "
-                "watched minutes over 4 weeks.",
+                nxt / BASELINE_WEEKS,  # per week, like the other impacts
+                f"Reorder the Sources on {name[uuid]}: it played its second Source for {round(nxt)} of "
+                f"{round(total)} watched minutes over 4 weeks.",
             )
 
     for event in data["events"]:
@@ -482,15 +520,22 @@ def worklist(prom, start, end, data, settings):
                 f"Add a second Provider's Source to {name[uuid]}{via}: watched {round(minutes)} min.",
             )
         if uuid in sources and not sources[uuid]:
-            add("unsourced", name[uuid], minutes, f"Add a Source to {name[uuid]}, or delete it.")
+            # Nothing can be watched on it, so it has no watched minutes to rank by: it ranks as
+            # LOW_VIEWING_HOURS of viewing, the least that judges a Provider.
+            add(
+                "unsourced", name[uuid], settings.low_viewing_hours * 60, f"Add a Source to {name[uuid]}, or delete it."
+            )
         if not assigned.get(uuid) or not programs.get(uuid):
             add("no_guide", name[uuid], minutes, f"Fix the guide data for {name[uuid]}.")
+    watched_by_guide = Counter()
+    for labels, _ in _latest(prom, CHANNEL_GUIDE_PROGRAMS, end):
+        watched_by_guide[labels.get("guide_source", "")] += watched.get(labels.get("channel_uuid"), 0)
     for g in data["guide_sources"]:
         if g["error_minutes"] > settings.guide_error_hours * 60:
             add(
                 "guide_error",
                 g["name"],
-                g["channels"],
+                watched_by_guide[g["name"]],
                 f"Fix Guide Source {g['name']}: in error for {g['error_minutes'] / 60:.0f} h this week.",
             )
 
@@ -522,6 +567,7 @@ def build(prom, start, end, tz, settings):
         }
     }
     data.update(headline(prom, start, end, settings))
+    data["empty"] = data["coverage"] < settings.coverage_empty
     data["providers"] = providers(prom, start, end, settings)
     data["events"] = events(prom, start, end, tz, settings)
     data["guide_sources"] = guide_sources(prom, start, end)

@@ -91,3 +91,24 @@ def test_an_upstream_may_declare_paths_that_need_an_empty_writable_volume(tmp_pa
     )
     (app,) = load_upstreams(component)
     assert app.volumes == ("/data",)
+
+
+def test_an_upstream_may_pin_files_its_contract_tests_install_by_url_and_sha256(tmp_path):
+    sha = "c" * 64
+    component = write_upstreams(
+        tmp_path / "demo",
+        f"upstreams:\n  app:\n    image: ghcr.io/example/app:1.0.0@{DIGEST}\n    port: 80\n"
+        f"    files:\n      plugin:\n        url: https://example.com/plugin-1.0.zip\n        sha256: {sha}\n",
+    )
+    (app,) = load_upstreams(component)
+    assert app.files == {"plugin": ("https://example.com/plugin-1.0.zip", sha)}
+
+
+def test_a_pinned_file_must_name_its_sha256(tmp_path):
+    component = write_upstreams(
+        tmp_path / "demo",
+        f"upstreams:\n  app:\n    image: ghcr.io/example/app:1.0.0@{DIGEST}\n    port: 80\n"
+        "    files:\n      plugin:\n        url: https://example.com/plugin-1.0.zip\n",
+    )
+    with pytest.raises(ValueError, match="sha256"):
+        load_upstreams(component)

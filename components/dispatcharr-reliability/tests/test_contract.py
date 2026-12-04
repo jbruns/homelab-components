@@ -2,12 +2,16 @@
 
 Seeds a fresh instance as its first admin: a standard-level user with an API key, a hand-added stream (it lands in
 Dispatcharr's built-in account, which is never a Provider) and a Channel playing it. Then reads it the way the
-component does, with that user's key.
+component does, with that user's key. Also installs the pinned exporter plugin, whose series the consuming repo's
+recording rules read, and checks it serves them on this Dispatcharr.
 """
 
 import json
+import subprocess
+import time
 import urllib.error
 import urllib.request
+import uuid
 
 import pytest
 
@@ -91,7 +95,10 @@ def test_the_guide_endpoints_answer_with_the_fields_used(upstream):
     key = seeded(dispatcharr)
     assert isinstance(call(dispatcharr.url, "/api/epg/sources/", key=key), list)
     assert isinstance(call(dispatcharr.url, "/api/epg/epgdata/", key=key), list)
-    assert "data" in call(dispatcharr.url, "/api/epg/grid/", key=key)
+    assert "data" in call(dispatcharr.url, "/api/epg/grid/?days=3", key=key)
+    with pytest.raises(urllib.error.HTTPError) as refused:  # it reads `days`: a bad one is refused, not ignored
+        call(dispatcharr.url, "/api/epg/grid/?days=soon", key=key)
+    assert refused.value.code == 400
 
 
 @pytest.mark.contract
@@ -132,3 +139,84 @@ def test_a_webhook_integration_with_a_secret_header_can_subscribe_to_each_counte
         )
     subscribed = {s["event"] for s in call(dispatcharr.url, "/api/connect/subscriptions/", token=token)}
     assert COUNTED <= subscribed
+
+
+def upload(base, path, filename, content, token):
+    """POST one file as multipart/form-data field `file`."""
+    boundary = uuid.uuid4().hex
+    body = (
+        (
+            f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="{filename}"\r\n'
+            "Content-Type: application/zip\r\n\r\n"
+        ).encode()
+        + content
+        + f"\r\n--{boundary}--\r\n".encode()
+    )
+    request = urllib.request.Request(
+        base + path,
+        data=body,
+        headers={"Content-Type": f"multipart/form-data; boundary={boundary}", "Authorization": f"Bearer {token}"},
+    )
+    with urllib.request.urlopen(request, timeout=60) as response:
+        return json.loads(response.read())
+
+
+def exporter_metrics(container, timeout=90):
+    """The exporter plugin's /metrics, read inside the container (its port is not published)."""
+    read = (
+        "import urllib.request; "
+        "print(urllib.request.urlopen('http://127.0.0.1:9192/metrics', timeout=5).read().decode())"
+    )
+    deadline = time.monotonic() + timeout
+    while True:
+        done = subprocess.run(["docker", "exec", container, "python3", "-c", read], capture_output=True, text=True)
+        if done.returncode == 0 and "dispatcharr_" in done.stdout:
+            return done.stdout
+        if time.monotonic() > deadline:
+            raise AssertionError(f"the exporter plugin never served /metrics: {done.stderr[-500:]}")
+        time.sleep(3)
+
+
+@pytest.mark.contract
+def test_the_pinned_exporter_plugin_serves_the_series_the_recording_rules_read(upstream):
+    dispatcharr = upstream("dispatcharr")
+    seeded(dispatcharr)
+    token, base = _seeded["token"], dispatcharr.url
+    # A limited M3U account: the plugin reports each of its profiles' connections and limit.
+    call(
+        base,
+        "/api/m3u/accounts/",
+        {
+            "name": "contract-provider",
+            "server_url": "http://127.0.0.1:1/list.m3u",
+            "account_type": "STD",
+            "max_streams": 2,
+        },
+        token=token,
+    )
+    plugin = upload(
+        base, "/api/plugins/plugins/import/", "dispatcharr-exporter.zip", dispatcharr.file("exporter-plugin"), token
+    )
+    key = plugin["plugin"]["key"]
+    call(base, f"/api/plugins/plugins/{key}/settings/", {"settings": {"include_m3u_stats": True}}, token=token)
+    call(
+        base,
+        f"/api/plugins/plugins/{key}/enabled/",
+        {"enabled": True, "acknowledge_capabilities": plugin["plugin"].get("capabilities") or []},
+        token=token,
+    )
+    call(base, f"/api/plugins/plugins/{key}/run/", {"action": "restart_server"}, token=token)
+
+    text = exporter_metrics(dispatcharr.container)
+    # The per-stream series exist only while a Channel plays; the plugin declares them regardless.
+    for family in (
+        "dispatcharr_stream_metadata",
+        "dispatcharr_stream_index",
+        "dispatcharr_stream_active_clients",
+        "dispatcharr_stream_buffering_speed",
+    ):
+        assert f"# TYPE {family} gauge" in text, family
+    limit = [line for line in text.splitlines() if line.startswith("dispatcharr_profile_max_connections{")]
+    used = [line for line in text.splitlines() if line.startswith("dispatcharr_profile_connections{")]
+    assert any('account_name="contract-provider"' in line and line.endswith(" 2") for line in limit), limit
+    assert any('account_name="contract-provider"' in line for line in used), used

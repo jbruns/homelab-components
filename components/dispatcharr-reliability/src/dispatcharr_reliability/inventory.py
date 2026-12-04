@@ -93,8 +93,8 @@ def provider_names(accounts, configured):
     return {a["name"] for a in accounts if a["name"] != BUILTIN_ACCOUNT}
 
 
-def snapshot(api, configured_providers, now=None):
-    """Read the API once and return the Inventory."""
+def snapshot(api, configured_providers, now=None, guide_days=3):
+    """Read the API once and return the Inventory; guide coverage looks `guide_days` ahead."""
     now = now or datetime.now(UTC)
     accounts = api.get("/api/m3u/accounts/")
     groups = {g["id"]: g["name"] for g in api.get("/api/channels/groups/")}
@@ -102,7 +102,7 @@ def snapshot(api, configured_providers, now=None):
     channels = api.get("/api/channels/channels/")
     guide_sources = api.get("/api/epg/sources/")
     guide_data = {d["id"]: d for d in api.get("/api/epg/epgdata/")}
-    grid = api.get("/api/epg/grid/").get("data", [])
+    grid = api.get(f"/api/epg/grid/?days={guide_days}").get("data", [])
 
     account_names = {a["id"]: a["name"] for a in accounts}
     providers = provider_names(accounts, configured_providers)

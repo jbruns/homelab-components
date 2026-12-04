@@ -11,3 +11,8 @@ upstreams:
       DISPATCHARR_ENV: aio
       REDIS_HOST: localhost
       CELERY_BROKER_URL: redis://localhost:6379/0
+    # The exporter plugin, as the Host runs it: the consuming repo's recording rules read its series.
+    files:
+      exporter-plugin:
+        url: https://github.com/swvn-dispatch/dispatcharr-exporter/releases/download/v3.1.0/dispatcharr-exporter-3.1.0.zip
+        sha256: c461f3602b95fd06bf1e0410a408089fdcc76888cf47d3c941c3d7062a7a91ce

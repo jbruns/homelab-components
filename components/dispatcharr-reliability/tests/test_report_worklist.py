@@ -11,6 +11,8 @@ H = "channel:dispatcharr_healthy:bool"
 B = "channel:dispatcharr_buffering:bool"
 OB = "channel:dispatcharr_on_backup:bool"
 HOB = "channel:dispatcharr_healthy_on_backup:bool"
+ON = "channel:dispatcharr_on_next:bool"
+HON = "channel:dispatcharr_healthy_on_next:bool"
 P = "dispatcharr_reliability_"
 
 
@@ -125,10 +127,10 @@ def test_worklist_lists_expiry_capacity_unsourced_single_provider_and_guide_gaps
     data = report(fake_prometheus(quiet).url, capsys)
     assert items(data) == [
         ("expiry", "prov-a"),  # impact: all 225 minutes prov-a carried
+        ("unsourced", "Empty"),  # nothing can be watched on it: ranks as LOW_VIEWING_HOURS (2 h) of viewing
         ("single_provider", "Solo"),  # 45 watched minutes on one Provider
         ("no_guide", "Solo"),
         ("connection_limit", "prov-a"),  # 7 minutes at the limit
-        ("unsourced", "Empty"),
     ]
     # The event Channel PPV 9 has no Sources and no guide, and is exempt from both.
     assert data["worklist"]["more"] == {"no_guide": 1}
@@ -144,8 +146,33 @@ def test_worklist_suggests_reordering_a_channel_that_played_its_backup_more_than
     quiet[H].append((two, rd.run(base, 300, step=300)))
     quiet[OB] = [(two, rd.run(base, 300, step=300))]
     quiet[HOB] = [(two, rd.run(base, 300, step=300))]
+    quiet[ON] = [(two, rd.run(base, 300, step=300))]
+    quiet[HON] = [(two, rd.run(base, 300, step=300))]
     data = report(fake_prometheus(quiet).url, capsys)
-    assert ("reorder_sources", "One") in items(data)
+    reorder = [i for i in data["worklist"]["items"] if i["rule"] == "reorder_sources"]
+    assert [(i["subject"], i["impact"]) for i in reorder] == [("One", 75)]  # 300 minutes over 4 weeks, per week
+
+
+def test_worklist_compares_the_primary_with_the_next_source_not_with_later_ones(fake_prometheus, quiet, rd, capsys):
+    three = rd.channel("u1", "One", "prov-b")
+    base = rd.START - 14 * 86400
+    # Five hours on a backup, all of it on the third Source: the second Source never played.
+    quiet[W].append((three, rd.run(base, 300, step=300)))
+    quiet[H].append((three, rd.run(base, 300, step=300)))
+    quiet[OB] = [(three, rd.run(base, 300, step=300))]
+    quiet[HOB] = [(three, rd.run(base, 300, step=300))]
+    data = report(fake_prometheus(quiet).url, capsys)
+    assert ("reorder_sources", "One") not in items(data)
+
+
+def test_a_guide_source_in_error_ranks_by_the_minutes_watched_on_its_channels(fake_prometheus, quiet, rd, capsys):
+    quiet["guide_source:dispatcharr_refresh_error:bool"] = [
+        ({"guide_source": "prov-a", "status": "error"}, rd.run(rd.START + rd.MIN, rd.WEEK))
+    ]
+    data = report(fake_prometheus(quiet).url, capsys)
+    assert [(i["rule"], i["subject"], i["impact"]) for i in data["worklist"]["items"]] == [
+        ("guide_error", "prov-a", 180)  # One, on prov-a's guide, was watched 180 minutes
+    ]
 
 
 def test_worklist_lists_an_event_below_its_healthy_threshold_with_the_source_that_failed(
@@ -163,3 +190,17 @@ def test_worklist_lists_an_event_below_its_healthy_threshold_with_the_source_tha
     assert [(i["subject"], i["impact"]) for i in event_items] == [("PPV 01: Big Fight", 12)]
     assert "prov-b" in event_items[0]["text"]
     assert seen  # the event Channel is gone by the end of the week and still reported
+
+
+def test_a_week_with_almost_no_data_is_one_no_data_line(fake_prometheus, quiet, rd, capsys):
+    quiet["dispatcharr:reliability_coverage:bool"] = [({}, rd.run(rd.at(6, 20), 4 * 60))]  # 4 h of 168
+    url = fake_prometheus(quiet).url
+    data = report(url, capsys)
+    assert data["empty"] is True
+    environ = {"DISPATCHARR_API_KEY": "key", "WEBHOOK_SECRET": "s", "PROMETHEUS_URL": url, "TZ": "UTC"}
+    assert main(["report", "--week-ending", "2026-11-30"], environ) == 0
+    messages = json.loads(capsys.readouterr().out)
+    assert len(messages) == 1 and len(messages[0]["embeds"]) == 1
+    assert messages[0]["embeds"][0]["description"].startswith(
+        "No reliability data for 23–29 Nov 2026: the figures cover only 2.4% of the week."
+    )

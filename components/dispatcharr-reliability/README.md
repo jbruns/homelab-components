@@ -42,6 +42,7 @@ connection errors by Provider) or scheduled reliability reports.
 | `PORT` | `9105` | Port serving `/metrics`, `/healthz` and `/events/<type>`. |
 | `TIMEOUT` | `10` | Seconds to wait for Dispatcharr, Prometheus and Discord. |
 | `REFRESH_INTERVAL` | `600` | Seconds between reads of Dispatcharr's API. |
+| `GUIDE_DAYS` | `3` | Days ahead the guide coverage looks for programs. |
 | `REPORT_ENABLED` | `true` | Send the weekly report from the running process. |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | Prometheus holding the recording rules below and this component's metrics. |
 | `PROMETHEUS_USERNAME` | (empty) | Basic auth user for Prometheus. Empty: no auth. |
@@ -54,6 +55,7 @@ connection errors by Provider) or scheduled reliability reports.
 | `GRAFANA_URL` | (empty) | Dashboard URL the report links to, with the week's `from`/`to` added. Empty: no link. |
 | `LOW_VIEWING_HOURS` | `2` | Below this many watched hours a Provider is marked "too little viewing to judge". |
 | `COVERAGE_PARTIAL` | `0.95` | Below this share of the week covered by data, the report is flagged partial. |
+| `COVERAGE_EMPTY` | `0.1` | Below this share, the report is one "No reliability data" line instead of figures. |
 | `EVENT_MIN_MINUTES` | `20` | Shortest watched window that counts as an Event. |
 | `EVENT_HEALTHY_MIN` | `0.95` | An Event less healthy than this goes on the worklist. |
 | `EXPIRY_WARN_DAYS` | `14` | A Provider expiring within this many days goes on the worklist. |
@@ -71,7 +73,7 @@ connection errors by Provider) or scheduled reliability reports.
 | `dispatcharr_reliability_channel_providers{channel_uuid}` | Distinct Providers among its Sources. |
 | `dispatcharr_reliability_channel_other_sources{channel_uuid}` | Sources from accounts that are not Providers. Single-Provider: providers 1, other 0. |
 | `dispatcharr_reliability_channel_guide_assigned{channel_uuid}` | 1 if guide data is assigned. |
-| `dispatcharr_reliability_channel_guide_programs{channel_uuid,guide_source}` | Guide programs not yet ended within the next day. |
+| `dispatcharr_reliability_channel_guide_programs{channel_uuid,guide_source}` | Guide programs not yet ended within `GUIDE_DAYS`. |
 | `dispatcharr_reliability_live_program{channel_uuid,title}` | The live program airing now, by the guide. |
 | `dispatcharr_reliability_provider_status{provider,status}` | 1 for the Provider's current M3U refresh status. |
 | `dispatcharr_reliability_provider_streams{provider}` | Streams the Provider lists. |
@@ -121,6 +123,8 @@ that sums the same rules shows the same figures.
 | `channel:dispatcharr_healthy:bool` | Watched, not buffering and not slow. |
 | `channel:dispatcharr_on_backup:bool` | Watched and playing a Source other than its first (`stream_index > 0`). |
 | `channel:dispatcharr_healthy_on_backup:bool` | Healthy and on a backup. |
+| `channel:dispatcharr_on_next:bool` | Watched and playing its second Source (`stream_index == 1`). |
+| `channel:dispatcharr_healthy_on_next:bool` | Healthy and on its second Source. |
 | `provider:dispatcharr_connection_usage:ratio{provider}` | Connections in use over the Provider's limit (Providers with a limit). |
 | `dispatcharr:reliability_coverage:bool` | 1 while both the exporter plugin's scrape and this component are up. |
 | `dispatcharr:uptime:bool` | Dispatcharr's Uptime. |
@@ -136,12 +140,13 @@ that sums the same rules shows the same figures.
 
 Sections, in order:
 
-1. **Headline:** data coverage, flagged partial below `COVERAGE_PARTIAL`; Dispatcharr's Availability, restarts and
-   peak memory.
+1. **Headline:** data coverage; Dispatcharr's Availability, restarts and peak memory. Below `COVERAGE_PARTIAL` the
+   headline warns and every section's title says "partial data". Below `COVERAGE_EMPTY` the whole report is one
+   "No reliability data" line.
 2. **Providers:** one line per Provider, ranked worst first by unhealthy minutes per watched hour. Each line shows:
    - watched hours and healthy share, with the 4-week baseline
-   - buffering and slow minutes
-   - failovers away and connect failures
+   - buffering and slow minutes, failovers away and connect failures, each also per watched hour against the
+     same rate over the 4 weeks before
    - peak connection use and minutes at the limit
    - refresh-error minutes, and the stream count with its change over the week
    - expiry, and its Guide Source (the one with the Provider's name)
@@ -153,20 +158,24 @@ Sections, in order:
 4. **Guide Sources:** status, hours in error, worst staleness, and how many of its Channels have upcoming programs.
 5. **Worklist:** at most `WORKLIST_MAX` actions, ranked by the watched minutes they affect:
    - expiry, and minutes at the connection limit
-   - reordering the Sources of a Channel that played its backup more, or more healthily, than its first Source over
-     4 weeks
+   - reordering the Sources of a Channel that played its second Source more, or more healthily, than its first
+     over 4 weeks
    - Events below `EVENT_HEALTHY_MIN`
    - watched Single-Provider Channels, Unsourced Channels, and Channels without guide data
    - Guide Sources in error
 
-   Event Channels are exempt from the Unsourced, Single-Provider and guide rules.
+   A Guide Source's impact is the minutes watched on its Channels. An Unsourced Channel cannot be watched, so it
+   ranks as `LOW_VIEWING_HOURS` of viewing. Event Channels are exempt from the Unsourced, Single-Provider and guide
+   rules.
 
 A week where nothing went wrong posts one all-clear line. A report spans as many messages as Discord's limits need:
 10 embeds and 6,000 characters per message, and 4,096 per description.
 
 On start, the process reads `dispatcharr_reliability_last_report_timestamp_seconds` back from Prometheus, so a
-restart does not send the same week twice. Alert on that timestamp growing older than 8 days, or on
-`dispatcharr_reliability_last_report_success == 0`.
+restart does not send the same week twice. With none there (a first start, or none in 8 days), it waits for the
+next scheduled send rather than report a week it has no data for. If Discord refuses one message of several, the
+retry sends only the messages not yet delivered. Alert on that timestamp growing older than 8 days once the
+component has run that long, or on `dispatcharr_reliability_last_report_success == 0`.
 
 ## Commands
 
@@ -201,7 +210,7 @@ The component reads these endpoints, all at standard level, as verified against 
 - `/api/m3u/accounts/`: `status`, `earliest_expiration`
 - `/api/epg/sources/`: `status`, `updated_at`
 - `/api/epg/epgdata/`: `epg_source`, `tvg_id`
-- `/api/epg/grid/`: programs from the previous hour to the next 24 hours, keyed by `tvg_id`, with `is_live`
+- `/api/epg/grid/?days=N`: programs from the previous hour to `GUIDE_DAYS` ahead, keyed by `tvg_id`, with `is_live`
 
 Dispatcharr deletes an auto-created Channel once its Provider drops the Source. Prometheus keeps the Channel's series
 from while it existed, which is how the report still names it.
