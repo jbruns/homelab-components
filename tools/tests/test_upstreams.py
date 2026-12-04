@@ -82,3 +82,12 @@ def test_an_upstream_without_a_port_is_a_cli(tmp_path):
     (restic,) = load_upstreams(component)
     assert restic.port is None
     assert restic.env == {"RESTIC_PASSWORD": "x"}
+
+
+def test_an_upstream_may_declare_paths_that_need_an_empty_writable_volume(tmp_path):
+    component = write_upstreams(
+        tmp_path / "demo",
+        f"upstreams:\n  app:\n    image: ghcr.io/example/app:1.0.0@{DIGEST}\n    port: 80\n    volumes: [/data]\n",
+    )
+    (app,) = load_upstreams(component)
+    assert app.volumes == ("/data",)

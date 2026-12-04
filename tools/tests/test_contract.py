@@ -41,3 +41,17 @@ def test_a_cli_upstream_starts_no_container_and_runs_its_image_once_per_command(
     assert cli.command("--volume", "/x:/y") == [
         "docker", "run", "--rm", "--interactive", "--env", "A=1", "--volume", "/x:/y", IMAGE
     ]  # fmt: skip
+
+
+def test_a_started_upstream_gets_an_anonymous_volume_at_each_declared_path():
+    repository, rest = IMAGE.split(":", 1)
+    tag, digest = rest.split("@")
+    spec = Upstream(
+        name="whoami", repository=repository, tag=tag, digest=digest, port=80, ready_path="/health", volumes=("/data",)
+    )
+    container, _ = _start(spec)
+    try:
+        mounts = docker("inspect", "--format", "{{range .Mounts}}{{.Type}}:{{.Destination}} {{end}}", container)
+        assert mounts.split() == ["volume:/data"]
+    finally:
+        remove_container(container)

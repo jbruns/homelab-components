@@ -81,6 +81,8 @@ def _start(spec):
     options = _env_options(spec.env)
     if spec.privileged:
         options.append("--privileged")
+    for path in spec.volumes:
+        options += ["--volume", path]
     container = _docker("run", "--detach", "--publish", f"127.0.0.1::{spec.port}", *options, image)
     try:
         host_port = _docker("port", container, f"{spec.port}/tcp").splitlines()[0].rsplit(":", 1)[1]
