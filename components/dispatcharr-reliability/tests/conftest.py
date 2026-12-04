@@ -1,3 +1,4 @@
+import base64
 import json
 import re
 import threading
@@ -152,6 +153,8 @@ def fake_prometheus(http_server):
         }
 
     def respond(method, path, headers, body):
+        if auth is not None and headers.get("Authorization") != auth:
+            return 401, {"status": "error", "error": "unauthorized"}
         parsed = urllib.parse.urlsplit(path)
         q = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query or body.decode()).items()}
         expr = q["query"]
@@ -187,12 +190,15 @@ def fake_prometheus(http_server):
             rows.append((labels, at, value))
         return 200, vector(rows)
 
-    def start(series):
-        nonlocal data
+    def start(series, basic_auth=None):
+        """basic_auth=(user, password) makes every request without those credentials fail with 401."""
+        nonlocal data, auth
         data = series
+        if basic_auth:
+            auth = "Basic " + base64.b64encode(f"{basic_auth[0]}:{basic_auth[1]}".encode()).decode()
         return http_server(respond)
 
-    data = {}
+    data, auth = {}, None
     return start
 
 

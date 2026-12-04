@@ -60,6 +60,8 @@ class Config:
     settings: Settings
     discord_webhook_file: str
     grafana_url: str
+    prometheus_username: str
+    prometheus_password_file: str
     report_weekday: int
     report_hour: int
     retry_minutes: float
@@ -84,6 +86,8 @@ class Config:
             tz_name=environ.get("TZ", "UTC"),
             discord_webhook_file=environ.get("DISCORD_WEBHOOK_FILE", "/run/secrets/discord_webhook"),
             grafana_url=environ.get("GRAFANA_URL", ""),
+            prometheus_username=environ.get("PROMETHEUS_USERNAME", ""),
+            prometheus_password_file=environ.get("PROMETHEUS_PASSWORD_FILE", ""),
             report_weekday=int(environ.get("REPORT_WEEKDAY", "0")),
             report_hour=int(environ.get("REPORT_HOUR", "8")),
             retry_minutes=float(environ.get("REPORT_RETRY_MINUTES", "15")),
@@ -97,6 +101,15 @@ class Config:
                 guide_error_hours=float(environ.get("GUIDE_ERROR_HOURS", "24")),
             ),
         )
+
+
+def prometheus(config):
+    """A Prometheus client, with basic auth when a username is configured."""
+    password = None
+    if config.prometheus_username and config.prometheus_password_file:
+        with open(config.prometheus_password_file) as f:
+            password = f.read().strip()
+    return Prometheus(config.prometheus_url, config.timeout, config.prometheus_username or None, password)
 
 
 @dataclass
@@ -142,9 +155,7 @@ class Reporter:
         """Recover when the last report was sent from Prometheus, so a restart does not send it twice."""
         now = now or datetime.now(self.config.tz)
         try:
-            rows = Prometheus(self.config.prometheus_url, self.config.timeout).query(
-                f"last_over_time({LAST_REPORT}[{8 * 86400}s])", now.timestamp()
-            )
+            rows = prometheus(self.config).query(f"last_over_time({LAST_REPORT}[{8 * 86400}s])", now.timestamp())
             if rows:
                 self.state.last_report = max(v for _, v in rows)
         except Exception as e:
@@ -168,7 +179,7 @@ class Reporter:
         start, end = week_ending(due.date(), self.config.tz)
         try:
             data = build(
-                Prometheus(self.config.prometheus_url, self.config.timeout),
+                prometheus(self.config),
                 start,
                 end,
                 self.config.tz,
@@ -296,7 +307,7 @@ def report_command(config, args):
             return 2
     day = date.fromisoformat(options["--week-ending"]) if options["--week-ending"] else last_week_end(config)
     start, end = week_ending(day, config.tz)
-    data = build(Prometheus(config.prometheus_url, config.timeout), start, end, config.tz, config.settings)
+    data = build(prometheus(config), start, end, config.tz, config.settings)
     if options["--format"] == "data":
         print(json.dumps(data, indent=2))
         return 0

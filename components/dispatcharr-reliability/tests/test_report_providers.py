@@ -143,3 +143,13 @@ def test_providers_rank_worst_first_per_watched_hour_and_too_little_viewing_is_m
     rows = report(fake_prometheus(week).url, capsys)["providers"]
     assert [r["name"] for r in rows] == ["prov-a", "prov-b"]
     assert [r["low_viewing"] for r in rows] == [False, True]
+
+
+def test_prometheus_is_read_with_basic_auth_when_a_user_and_password_file_are_set(
+    fake_prometheus, week, tmp_path, capsys
+):
+    secret = tmp_path / "prometheus_password"
+    secret.write_text("hunter2\n")
+    url = fake_prometheus(week, basic_auth=("reader", "hunter2")).url
+    data = report(url, capsys, PROMETHEUS_USERNAME="reader", PROMETHEUS_PASSWORD_FILE=str(secret))
+    assert by_name(data["providers"])["prov-a"]["watched_minutes"] == 120

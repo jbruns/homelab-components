@@ -1,16 +1,22 @@
 """A minimal client for Prometheus's HTTP query API."""
 
+import base64
 import json
 import urllib.parse
 import urllib.request
 
 
 class Prometheus:
-    def __init__(self, url, timeout):
+    def __init__(self, url, timeout, username=None, password=None):
         self.url, self.timeout = url.rstrip("/"), timeout
+        self.headers = {}
+        if username:
+            token = base64.b64encode(f"{username}:{password or ''}".encode()).decode()
+            self.headers["Authorization"] = f"Basic {token}"
 
     def _get(self, path, params):
-        with urllib.request.urlopen(f"{self.url}{path}?{urllib.parse.urlencode(params)}", timeout=self.timeout) as r:
+        request = urllib.request.Request(f"{self.url}{path}?{urllib.parse.urlencode(params)}", headers=self.headers)
+        with urllib.request.urlopen(request, timeout=self.timeout) as r:
             body = json.load(r)
         if body.get("status") != "success":
             raise RuntimeError(f"Prometheus query failed: {body.get('error', 'unknown error')}")

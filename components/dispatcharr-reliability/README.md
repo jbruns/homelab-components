@@ -44,6 +44,8 @@ connection errors by Provider) or scheduled reliability reports.
 | `REFRESH_INTERVAL` | `600` | Seconds between reads of Dispatcharr's API. |
 | `REPORT_ENABLED` | `true` | Send the weekly report from the running process. |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | Prometheus holding the recording rules below and this component's metrics. |
+| `PROMETHEUS_USERNAME` | (empty) | Basic auth user for Prometheus. Empty: no auth. |
+| `PROMETHEUS_PASSWORD_FILE` | (empty) | File holding that user's password. |
 | `TZ` | `UTC` | Time zone for the report's week, its schedule and its times. |
 | `REPORT_WEEKDAY` | `0` | Day to send the report, 0 = Monday. The week reported ends at local midnight starting that day. |
 | `REPORT_HOUR` | `8` | Local hour to send the report. |
