@@ -1,186 +1,235 @@
-"""The report as Discord webhook messages: content, the quiet week, Discord's size limits, and sending."""
+"""The report as Discord webhook messages: content, the quiet and partial weeks, Discord's size limits, and sending.
+
+Through `python -m dispatcharr_reliability report`, which prints the messages as JSON (or sends them with --send),
+from the series a stand-in Prometheus holds for the week.
+"""
 
 import json
 
+import pytest
+
 from dispatcharr_reliability.app import main
-from dispatcharr_reliability.discord import render
+
+W = "channel:dispatcharr_watched:bool"
+H = "channel:dispatcharr_healthy:bool"
+B = "channel:dispatcharr_buffering:bool"
+S = "channel:dispatcharr_slow:bool"
+P = "dispatcharr_reliability_"
+EVENTS = "dispatcharr:events:increase1m"
 
 
-def provider(name, **overrides):
-    row = {
-        "name": name,
-        "watched_minutes": 120,
-        "healthy_minutes": 104,
-        "buffering_minutes": 6,
-        "slow_minutes": 10,
-        "healthy_share": 104 / 120,
-        "unhealthy_per_hour": 8.0,
-        "baseline_healthy_share": 0.95,
-        "failovers_away": 2,
-        "connect_failures": 1,
-        "peak_connection_usage": 1.0,
-        "minutes_at_limit": 3,
-        "refresh_error_minutes": 0,
-        "streams": 90,
-        "streams_change": -10,
-        "expires_in_days": 10.0,
-        "low_viewing": False,
-        "guide": {"status": "success", "error_minutes": 0, "coverage": 1.0},
+def messages(prom_url, capsys, **env):
+    environ = {"DISPATCHARR_API_KEY": "key", "WEBHOOK_SECRET": "s", "PROMETHEUS_URL": prom_url, "TZ": "UTC"}
+    environ.update(env)
+    assert main(["report", "--week-ending", "2026-11-30"], environ) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def all_text(sent):
+    return "\n".join(f"{e.get('title', '')}\n{e.get('description', '')}" for m in sent for e in m["embeds"])
+
+
+def info(uuid, name, event=False):
+    return {
+        "channel_uuid": uuid,
+        "channel_number": "1",
+        "channel_name": name,
+        "channel_group": "G",
+        "event": "1" if event else "0",
     }
-    row.update(overrides)
-    return row
 
 
-def event(title, **overrides):
-    row = {
-        "title": title,
-        "start": "2026-11-26T20:00",
-        "end": "2026-11-26T23:00",
-        "channels": [
-            {
-                "name": "NFL Team A",
-                "uuid": "u10",
-                "watched_minutes": 40,
-                "healthy_minutes": 36,
-                "buffering_minutes": 4,
-                "failovers": 0,
-                "providers": ["prov-a"],
-                "single_provider": False,
-            }
-        ],
-        "watched_minutes": 179,
-        "healthy_minutes": 175,
-        "healthy_share": 175 / 179,
-        "buffering_minutes": 4,
-        "failovers": 1,
-        "manual_switches": 1,
-        "providers": ["prov-a", "prov-b"],
-        "single_provider": False,
+def event_labels(event, reason):
+    return {
+        "event": event,
+        "provider": "prov-a",
+        "channel_uuid": "u1",
+        "channel_name": "Sports One",
+        "reason": reason,
+        "guide_source": "",
     }
-    row.update(overrides)
-    return row
 
 
-DATA = {
-    "week": {"start": "2026-11-23", "end": "2026-11-29"},
-    "coverage": 0.988,
-    "partial": False,
-    "dispatcharr": {"availability": 0.999, "restarts": 1, "peak_memory": 0.82},
-    "providers": [provider("prov-a"), provider("prov-b", watched_minutes=60, low_viewing=True, expires_in_days=None)],
-    "events": [event("Thursday Night Football")],
-    "guide_sources": [
-        {
-            "name": "free",
-            "status": "error",
-            "error_minutes": 1800,
-            "max_staleness_hours": 72.0,
-            "channels": 1,
-            "covered": 0,
-            "coverage": 0.0,
-        }
-    ],
-    "worklist": {
-        "items": [
-            {"rule": "expiry", "subject": "prov-a", "impact": 120, "text": "Renew prov-a: it expires in 10 days."}
+@pytest.fixture
+def week(rd):
+    """A week with something in every section: two Providers, an Event, a Guide Source in error, a worklist."""
+    seen = rd.END - 60
+    full = rd.run(rd.START + rd.MIN, rd.WEEK)
+    base = rd.START - 7 * 24 * 3600  # inside the 4 weeks before the reported week
+    game, fight = rd.at(1, 20), rd.at(3, 20)  # Tuesday 20:00, Thursday 20:00
+    a, b = rd.channel("u1", "Sports One", "prov-a"), rd.channel("u2", "Sports Two", "prov-b")
+    ppv = rd.channel("u4", "PPV 01: Big Fight", "prov-a")
+    return {
+        "dispatcharr:reliability_coverage:bool": [({}, {**full, **rd.run(rd.at(4, 2), 120, 0)})],
+        "dispatcharr:uptime:bool": [({}, {**full, **rd.run(rd.at(5, 3), 10, 0)})],
+        "dispatcharr:memory_usage:ratio": [({}, {**rd.run(rd.START + rd.MIN, rd.WEEK, 0.4), rd.at(1, 21): 0.82})],
+        "dispatcharr:start_time:seconds": [
+            ({}, {**rd.run(rd.START, 3 * 1440, 1000.0), **rd.run(rd.at(3, 0), 4 * 1440, 2000.0)})
         ],
-        "more": {"no_guide": 3},
-    },
-    "quiet": False,
-}
+        # prov-a: 120 minutes this week, 104 healthy, 6 buffering, 10 slow; 600 in the 4 weeks before, 570 healthy,
+        # 60 buffering, 30 slow. The PPV Event, 60 minutes of it, plays on prov-a too.
+        W: [
+            (a, {**rd.run(base, 600, step=300), **rd.run(game, 120)}),
+            (b, rd.run(rd.at(2, 19), 60)),
+            (ppv, rd.run(fight, 60)),
+        ],
+        H: [
+            (a, {**rd.run(base, 570, step=300), **rd.run(game, 104)}),
+            (b, rd.run(rd.at(2, 19), 60)),
+            (ppv, rd.run(fight, 48)),
+        ],
+        B: [(a, {**rd.run(base, 60, step=300), **rd.run(game + 40 * 60, 6)}), (ppv, rd.run(fight + 48 * 60, 12))],
+        S: [(a, {**rd.run(base, 30, step=300), **rd.run(game + 40 * 60, 10)})],
+        EVENTS: [
+            (
+                event_labels("channel_failover", "buffering_timeout"),
+                rd.increments([(game + 46 * 60, 1), (game + 70 * 60, 1)]),
+            ),
+            (event_labels("channel_error", "connection_failed"), rd.increments([(game, 1)])),
+        ],
+        "provider:dispatcharr_connection_usage:ratio": [
+            ({"provider": "prov-a"}, {**rd.run(game, 120, 0.5), **rd.run(game + 10 * 60, 3, 1.0)})
+        ],
+        "provider:dispatcharr_streams:count": [
+            ({"provider": "prov-a"}, {rd.START - 60: 100, seen: 90}),
+            ({"provider": "prov-b"}, {rd.START - 60: 50, seen: 50}),
+        ],
+        "provider:dispatcharr_expiry_timestamp_seconds:min": [({"provider": "prov-a"}, {seen: rd.END + 10 * 86400})],
+        P + "channel_info": [
+            (info("u1", "Sports One"), {seen: 1}),
+            (info("u2", "Sports Two"), {seen: 1}),
+            (info("u4", "PPV 01: Big Fight", event=True), {fight: 1}),
+        ],
+        P + "channel_sources": [({"channel_uuid": u}, {seen: 2}) for u in ("u1", "u2")],
+        P + "channel_providers": [({"channel_uuid": u}, {seen: 2}) for u in ("u1", "u2")],
+        P + "channel_other_sources": [({"channel_uuid": u}, {seen: 0}) for u in ("u1", "u2")],
+        P + "channel_guide_assigned": [({"channel_uuid": u}, {seen: 1}) for u in ("u1", "u2")],
+        P + "channel_guide_programs": [
+            ({"channel_uuid": "u1", "guide_source": "prov-a"}, {seen: 12}),
+            ({"channel_uuid": "u2", "guide_source": "free"}, {seen: 0}),
+        ],
+        # Guide Source "free" was in error for the last 30 hours of the week, its last update 72 hours before the end.
+        "guide_source:dispatcharr_refresh_error:bool": [
+            ({"guide_source": "prov-a", "status": "error"}, rd.run(rd.START + rd.MIN, rd.WEEK, 0)),
+            (
+                {"guide_source": "free", "status": "error"},
+                {**rd.run(rd.START + rd.MIN, rd.WEEK, 0), **rd.run(rd.END - 30 * 3600 + 60, 30 * 60)},
+            ),
+        ],
+        P + "guide_source_status": [
+            ({"guide_source": "prov-a", "status": "success"}, {seen: 1}),
+            ({"guide_source": "free", "status": "error"}, {seen: 1}),
+        ],
+        P + "guide_source_updated_timestamp_seconds": [
+            ({"guide_source": "prov-a"}, {t: t - 3600 for t in range(rd.START + 300, rd.END + 1, 300)}),
+            ({"guide_source": "free"}, {t: rd.END - 72 * 3600 for t in range(rd.END - 72 * 3600, rd.END + 1, 300)}),
+        ],
+    }
 
 
-def text_of(messages):
-    return "\n".join(json.dumps(m) for m in messages)
-
-
-def all_text(messages):
-    out = []
-    for m in messages:
-        for e in m["embeds"]:
-            out += [e.get("title", ""), e.get("description", ""), e.get("url", "")]
-            out += [f"{f['name']} {f['value']}" for f in e.get("fields", [])]
-    return "\n".join(out)
-
-
-def test_sections_appear_in_order_with_headline_figures(capsys):
-    messages = render(DATA, grafana_url="")
-    titles = [e["title"] for m in messages for e in m["embeds"]]
+def test_sections_appear_in_order_with_headline_figures(fake_prometheus, week, capsys):
+    sent = messages(fake_prometheus(week).url, capsys)
+    titles = [e["title"] for m in sent for e in m["embeds"]]
     assert titles == ["Live TV reliability, 23–29 Nov 2026", "Providers", "Events", "Guide Sources", "Worklist"]
-    text = all_text(messages)
+    text = all_text(sent)
     assert "Data covers 98.8% of the week" in text
     assert "Dispatcharr 99.9% available, 1 restart, peak memory 82%" in text
 
 
-def test_provider_lines_carry_the_scorecard_and_mark_too_little_viewing():
-    text = all_text(render(DATA, grafana_url=""))
-    assert "**prov-a**: 2.0 h watched, 87% healthy (4-week 95%), 8.0 unhealthy min per hour" in text
-    assert "2 failovers away" in text and "1 connect failure" in text and "expires in 10 days" in text
-    assert "3 min at the connection limit" in text and "90 streams (-10)" in text
-    assert "**prov-b**: 1.0 h watched" in text and "too little viewing to judge" in text
+def test_provider_lines_carry_the_scorecard_against_its_baseline_and_mark_too_little_viewing(
+    fake_prometheus, week, capsys
+):
+    text = all_text(messages(fake_prometheus(week).url, capsys))
+    # prov-a with the PPV Event: 3 watched hours, 152 of 180 minutes healthy (84%), 28 unhealthy: 9.3 per hour.
+    assert "**prov-a**: 3.0 h watched, 84% healthy (4-week 95%), 9.3 unhealthy min per hour" in text
+    assert "buffering 18 min, 6.0/h (4-week 6.0/h)" in text
+    assert "slow 10 min, 3.3/h (4-week 3.0/h)" in text
+    assert "2 failovers away, 0.7/h (4-week 0.0/h)" in text
+    assert "1 connect failure, 0.3/h (4-week 0.0/h)" in text
+    assert "3 min at the connection limit" in text and "90 streams (-10)" in text and "expires in 10 days" in text
+    assert "**prov-b**: 1.0 h watched, 100% healthy" in text and "too little viewing to judge" in text
 
 
-def test_event_guide_and_worklist_lines():
-    text = all_text(render(DATA, grafana_url=""))
-    assert "**Thursday Night Football**, Thu 26 Nov 20:00–23:00: 179 min, 98% healthy" in text
-    assert "1 manual switch" in text
+def test_event_guide_and_worklist_lines(fake_prometheus, week, capsys):
+    text = all_text(messages(fake_prometheus(week).url, capsys))
+    assert "**PPV 01: Big Fight**, Thu 26 Nov 20:00–21:00: 60 min, 80% healthy, 12 min buffering, prov-a" in text
     assert "**free**: error, 30 h in error, up to 72 h stale, guide data for 0 of 1 Channels" in text
     assert "1. Renew prov-a: it expires in 10 days." in text
-    assert "Also: 3 Channels without guide data" in text
 
 
-def test_partial_coverage_is_flagged_before_anything_else():
-    data = {**DATA, "coverage": 0.857, "partial": True}
-    first = render(data, grafana_url="")[0]["embeds"][0]["description"]
-    assert first.startswith("⚠️ Partial data: the figures cover only 85.7% of the week.")
+def test_items_past_the_worklist_limit_are_counted_by_kind(fake_prometheus, week, capsys):
+    text = all_text(messages(fake_prometheus(week).url, capsys, WORKLIST_MAX="1"))
+    assert "1. Renew prov-a: it expires in 10 days." in text
+    assert "\n2. " not in text
+    assert (
+        "Also: 1 Provider at its connection limit, 1 Event below its healthy threshold, 1 Guide Source in error, "
+        "1 Channel without guide data"
+    ) in text
 
 
-def test_a_quiet_week_is_one_all_clear_line():
-    data = {
-        **DATA,
-        "events": [],
-        "worklist": {"items": [], "more": {}},
-        "quiet": True,
-        "providers": [
-            provider(
-                "prov-a",
-                buffering_minutes=0,
-                slow_minutes=0,
-                failovers_away=0,
-                connect_failures=0,
-                minutes_at_limit=0,
-                healthy_minutes=120,
-                healthy_share=1.0,
-            )
-        ],
+def test_partial_coverage_is_flagged_before_anything_else_and_on_every_section(fake_prometheus, week, rd, capsys):
+    week["dispatcharr:reliability_coverage:bool"] = [
+        ({}, {**rd.run(rd.START + rd.MIN, rd.WEEK), **rd.run(rd.at(4, 0), 24 * 60, 0)})
+    ]
+    sent = messages(fake_prometheus(week).url, capsys)
+    embeds = [e for m in sent for e in m["embeds"]]
+    assert embeds[0]["description"].startswith("⚠️ Partial data: the figures cover only 85.7% of the week.")
+    assert [e["title"] for e in embeds[1:]] == [
+        "Providers (partial data)",
+        "Events (partial data)",
+        "Guide Sources (partial data)",
+        "Worklist (partial data)",
+    ]
+
+
+def test_a_quiet_week_is_one_all_clear_line(fake_prometheus, rd, capsys):
+    seen = rd.END - 60
+    full = rd.run(rd.START + rd.MIN, rd.WEEK)
+    one = rd.channel("u1", "One", "prov-a")
+    quiet = {
+        "dispatcharr:reliability_coverage:bool": [({}, full)],
+        "dispatcharr:uptime:bool": [({}, full)],
+        "provider:dispatcharr_streams:count": [({"provider": "prov-a"}, {seen: 10})],
+        W: [(one, rd.run(rd.at(1, 20), 120))],
+        H: [(one, rd.run(rd.at(1, 20), 120))],
     }
-    messages = render(data, grafana_url="")
-    assert len(messages) == 1 and len(messages[0]["embeds"]) == 1
-    assert messages[0]["embeds"][0]["description"].startswith("All clear: 2.0 h watched, 100% healthy.")
+    sent = messages(fake_prometheus(quiet).url, capsys)
+    assert len(sent) == 1 and len(sent[0]["embeds"]) == 1
+    assert sent[0]["embeds"][0]["description"].startswith("All clear: 2.0 h watched, 100% healthy.")
 
 
-def test_the_grafana_link_spans_the_reported_week():
-    messages = render(DATA, grafana_url="https://grafana.example.com/d/dispatcharr", tz_name="UTC")
-    head = messages[0]["embeds"][0]
+def test_the_grafana_link_spans_the_reported_week(fake_prometheus, week, capsys):
+    sent = messages(fake_prometheus(week).url, capsys, GRAFANA_URL="https://grafana.example.com/d/dispatcharr")
+    head = sent[0]["embeds"][0]
     assert head["url"] == "https://grafana.example.com/d/dispatcharr?from=1795392000000&to=1795996800000"
 
 
-def test_every_message_stays_inside_discords_limits():
+def test_every_message_stays_inside_discords_limits(fake_prometheus, rd, capsys):
+    seen = rd.END - 60
+    full = rd.run(rd.START + rd.MIN, rd.WEEK)
+    providers = [f"provider-with-a-rather-long-name-{i:02d}" for i in range(40)]
+    events = [(f"u{i}", f"An Event Channel With A Rather Long Name Number {i}") for i in range(30)]
     many = {
-        **DATA,
-        "providers": [provider(f"provider-{i:02d}") for i in range(40)],
-        "events": [event(f"An Event With A Rather Long Title Number {i}") for i in range(80)],
-        "worklist": {
-            "items": [{"rule": "no_guide", "subject": f"C{i}", "impact": 1, "text": "x" * 300} for i in range(5)],
-            "more": {"no_guide": 400, "unsourced": 3},
-        },
+        "dispatcharr:reliability_coverage:bool": [({}, full)],
+        "dispatcharr:uptime:bool": [({}, full)],
+        "provider:dispatcharr_streams:count": [({"provider": n}, {seen: 10}) for n in providers],
+        "provider:dispatcharr_refresh_error:bool": [({"provider": n}, rd.run(rd.at(2, 3), 60)) for n in providers],
+        P + "guide_source_status": [({"guide_source": n, "status": "success"}, {seen: 1}) for n in providers],
+        P + "channel_info": [
+            (info(u, name, event=True), {rd.at(1 + i // 10, i % 10 * 2): 1}) for i, (u, name) in enumerate(events)
+        ],
+        W: [
+            (rd.channel(u, name, providers[0]), rd.run(rd.at(1 + i // 10, i % 10 * 2), 60))
+            for i, (u, name) in enumerate(events)
+        ],
     }
-    messages = render(many, grafana_url="")
-    for m in messages:
+    sent = messages(fake_prometheus(many).url, capsys)
+    assert len(sent) > 1
+    for m in sent:
         assert len(m["embeds"]) <= 10
-        total = sum(len(e.get("title", "")) + len(e.get("description", "")) for e in m["embeds"])
-        assert total <= 6000
+        assert sum(len(e.get("title", "")) + len(e.get("description", "")) for e in m["embeds"]) <= 6000
         assert all(len(e.get("description", "")) <= 4096 for e in m["embeds"])
-    assert "more Events" in all_text(messages)
+    assert "… and 15 more Events" in all_text(sent)
 
 
 def test_send_posts_every_message_to_the_webhook_and_fails_when_discord_refuses(

@@ -284,3 +284,20 @@ def test_healthz_answers_without_calling_dispatcharr(http_server):
     dead = http_server(lambda *a: (500, {}))
     with running(config(dead.url)) as url, urllib.request.urlopen(url + "/healthz", timeout=5) as r:
         assert r.status == 200
+
+
+def test_guide_coverage_looks_ahead_the_configured_number_of_days(fake_dispatcharr, scrape):
+    later = {
+        "tvg_id": "one.tv",
+        "title": "Two Days On",
+        "is_live": False,
+        "start_time": iso(NOW + timedelta(days=2)),
+        "end_time": iso(NOW + timedelta(days=2, hours=1)),
+    }
+    api = API | {"/api/epg/grid/?days=3": {"data": GRID["data"] + [later]}}
+    with running(config(fake_dispatcharr(api).url)) as url:  # GUIDE_DAYS defaults to 3
+        m = scrape(url + "/metrics")
+    assert m.value("dispatcharr_reliability_channel_guide_programs", channel_uuid="u1", guide_source="prov-a") == 3
+    with running(config(fake_dispatcharr(api).url, GUIDE_DAYS="1")) as url:
+        m = scrape(url + "/metrics")
+    assert m.value("dispatcharr_reliability_channel_guide_programs", channel_uuid="u1", guide_source="prov-a") == 2

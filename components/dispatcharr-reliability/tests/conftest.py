@@ -61,7 +61,8 @@ def http_server():
 def fake_dispatcharr(http_server):
     """fake_dispatcharr(data, api_key) -> server serving `data` ({path: json}) to requests with that X-API-Key.
 
-    Paths are matched without their query string, except `/api/channels/streams/`, which is paged by `page`.
+    A key with a query string (`/api/epg/grid/?days=3`) matches only that exact request; other paths are matched
+    without their query string, except `/api/channels/streams/`, which is paged by `page`.
     """
 
     def start(data, api_key="key", page_size=2):
@@ -81,6 +82,8 @@ def fake_dispatcharr(http_server):
                     "previous": None,
                     "results": chunk,
                 }
+            if path in data:
+                return 200, data[path]
             if parsed.path in data:
                 return 200, data[parsed.path]
             return 404, {"detail": "Not found."}

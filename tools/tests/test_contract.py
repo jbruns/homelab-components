@@ -1,6 +1,9 @@
+import hashlib
 import subprocess
 
-from tools.contract import _start, remove_container
+import pytest
+
+from tools.contract import RunningUpstream, _start, remove_container
 from tools.upstreams import Upstream
 
 # Any small local image works; this is the template's pinned upstream, already pulled by its Contract Test.
@@ -55,3 +58,20 @@ def test_a_started_upstream_gets_an_anonymous_volume_at_each_declared_path():
         assert mounts.split() == ["volume:/data"]
     finally:
         remove_container(container)
+
+
+def test_a_pinned_file_is_fetched_and_checked_against_its_sha256(tmp_path):
+    source = tmp_path / "plugin.zip"
+    source.write_bytes(b"plugin bytes")
+    good = hashlib.sha256(b"plugin bytes").hexdigest()
+    running = RunningUpstream(
+        name="app",
+        image="example",
+        url=None,
+        env={},
+        container=None,
+        files={"plugin": (source.as_uri(), good), "tampered": (source.as_uri(), "0" * 64)},
+    )
+    assert running.file("plugin") == b"plugin bytes"
+    with pytest.raises(AssertionError, match="sha256"):
+        running.file("tampered")

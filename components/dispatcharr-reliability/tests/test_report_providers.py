@@ -34,8 +34,9 @@ def week(rd):
         # prov-a carried 120 minutes, 104 of them healthy, 6 buffering and 10 slow; its 4-week baseline was 95%.
         W: [(a, {**rd.run(base, 600, step=300), **rd.run(game, 120)}), (b, rd.run(rd.at(2, 19), 60))],
         H: [(a, {**rd.run(base, 570, step=300), **rd.run(game, 104)}), (b, rd.run(rd.at(2, 19), 60))],
-        B: [(a, rd.run(game + 40 * 60, 6))],
-        S: [(a, rd.run(game + 40 * 60, 10))],
+        # In the 4 weeks before, prov-a buffered 60 and ran slow 30 of its 600 watched minutes.
+        B: [(a, {**rd.run(base, 60, step=300), **rd.run(game + 40 * 60, 6)})],
+        S: [(a, {**rd.run(base, 30, step=300), **rd.run(game + 40 * 60, 10)})],
         OB: [],
         HOB: [],
         "dispatcharr:events:increase1m": [
@@ -153,3 +154,18 @@ def test_prometheus_is_read_with_basic_auth_when_a_user_and_password_file_are_se
     url = fake_prometheus(week, basic_auth=("reader", "hunter2")).url
     data = report(url, capsys, PROMETHEUS_USERNAME="reader", PROMETHEUS_PASSWORD_FILE=str(secret))
     assert by_name(data["providers"])["prov-a"]["watched_minutes"] == 120
+
+
+def test_scorecard_compares_each_rate_per_watched_hour_with_the_4_week_baseline(fake_prometheus, week, capsys):
+    providers = by_name(report(fake_prometheus(week).url, capsys)["providers"])
+    a = providers["prov-a"]
+    # This week: 2 watched hours with 6 buffering and 10 slow minutes, 2 failovers away and 1 connect failure.
+    assert a["per_hour"] == pytest.approx(
+        {"buffering_minutes": 3.0, "slow_minutes": 5.0, "failovers_away": 1.0, "connect_failures": 0.5}
+    )
+    # The 4 weeks before: 10 watched hours with 60 buffering and 30 slow minutes, no failovers and the four
+    # connect failures an hour before the week began.
+    assert a["baseline_per_hour"] == pytest.approx(
+        {"buffering_minutes": 6.0, "slow_minutes": 3.0, "failovers_away": 0.0, "connect_failures": 0.4}
+    )
+    assert providers["prov-b"]["baseline_per_hour"] is None  # nothing watched in the 4 weeks before

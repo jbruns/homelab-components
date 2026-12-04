@@ -8,6 +8,7 @@ A test marked `contract` asks for an upstream by its name in the Component's `up
         sonarr.url   # http://127.0.0.1:<published port>
         sonarr.env   # env from upstreams.yaml, e.g. the API key the container was started with
         sonarr.container   # container ID, e.g. to `docker exec` test data into the upstream
+        sonarr.file("plugin")   # bytes of a file pinned under `files:`, checked against its sha256
 
 An upstream declared without a `port` is a CLI (e.g. restic): nothing starts, and `.command(*docker_options)` is
 the argv that runs its image once with its env, e.g. `restic.command("--volume", f"{repo}:/repo") + ["init"]`.
@@ -16,12 +17,13 @@ The container runs from the pinned image, or from the image a Canary names (tool
 It starts once per test session and is removed at the end.
 """
 
+import hashlib
 import os
 import subprocess
 import time
 import urllib.error
 import urllib.request
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -38,6 +40,16 @@ class RunningUpstream:
     url: str | None
     env: dict
     container: str | None
+    files: dict = field(default_factory=dict)
+
+    def file(self, name):
+        """The bytes of the file pinned as `name`, fetched from its URL; fails if they do not match its sha256."""
+        url, sha256 = self.files[name]
+        with urllib.request.urlopen(url, timeout=60) as response:
+            body = response.read()
+        actual = hashlib.sha256(body).hexdigest()
+        assert actual == sha256, f"{self.name} file {name!r}: sha256 {actual}, pinned {sha256}"
+        return body
 
     def command(self, *docker_options):
         """argv running this upstream's image once, with its env and any extra `docker run` options."""
@@ -77,7 +89,9 @@ def _start(spec):
     image = contract_image(spec, os.environ)
     if spec.port is None:
         _docker("pull", "--quiet", image)
-        return None, RunningUpstream(name=spec.name, image=image, url=None, env=dict(spec.env), container=None)
+        return None, RunningUpstream(
+            name=spec.name, image=image, url=None, env=dict(spec.env), container=None, files=dict(spec.files)
+        )
     options = _env_options(spec.env)
     if spec.privileged:
         options.append("--privileged")
@@ -91,7 +105,9 @@ def _start(spec):
     except BaseException:
         remove_container(container)
         raise
-    return container, RunningUpstream(name=spec.name, image=image, url=url, env=dict(spec.env), container=container)
+    return container, RunningUpstream(
+        name=spec.name, image=image, url=url, env=dict(spec.env), container=container, files=dict(spec.files)
+    )
 
 
 @pytest.fixture(scope="session")

@@ -12,6 +12,8 @@
 #                      each is an anonymous volume, removed with the container
 #     privileged:      optional, default false; e.g. docker:<version>-dind as a pinned Docker Engine API
 #                      (with env DOCKER_TLS_CERTDIR: "", port 2375, ready_path /_ping)
+#     files:           optional {name: {url, sha256}} the tests install into the upstream, e.g. a plugin;
+#                      tests read one with .file("<name>"), which fails if its bytes do not match the sha256
 upstreams:
   whoami:
     image: traefik/whoami:v1.11.0@sha256:200689790a0a0ea48ca45992e0450bc26ccab5307375b41c84dfc4f2475937ab

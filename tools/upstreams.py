@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 _VERSION_TAG = re.compile(r"^(?P<prefix>v?)(?P<numbers>\d+(?:\.\d+)*)(?P<suffix>-[A-Za-z][\w.]*)?$")
+_SHA256 = re.compile(r"^[0-9a-f]{64}$")
 _PINNED_IMAGE = re.compile(
     r"^(?P<repository>[^\s:@]+(?::\d+/[^\s:@]+)?):(?P<tag>[^\s:@]+)@(?P<digest>sha256:[0-9a-f]{64})$"
 )
@@ -23,6 +24,7 @@ class Upstream:
     ready_path: str = "/"
     privileged: bool = False
     volumes: tuple = ()  # container paths that get an empty anonymous volume, removed with the container
+    files: dict = field(default_factory=dict)  # {name: (url, sha256)} the Contract Tests install, e.g. a plugin
 
     @property
     def image(self):
@@ -49,9 +51,19 @@ def load_upstreams(component_dir):
                 ready_path=spec.get("ready_path", "/"),
                 privileged=bool(spec.get("privileged", False)),
                 volumes=tuple(str(v) for v in spec.get("volumes") or ()),
+                files=_files(path, name, spec.get("files") or {}),
             )
         )
     return upstreams
+
+
+def _files(path, upstream, declared):
+    files = {}
+    for name, pin in declared.items():
+        if not _SHA256.match(str(pin.get("sha256", ""))) or not pin.get("url"):
+            raise ValueError(f"{path}: upstream {upstream!r} file {name!r} must pin a url and its sha256")
+        files[name] = (str(pin["url"]), pin["sha256"])
+    return files
 
 
 def contract_image(upstream, environ):

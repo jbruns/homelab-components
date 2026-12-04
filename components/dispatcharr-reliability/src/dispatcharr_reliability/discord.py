@@ -11,16 +11,17 @@ EMBEDS_MAX = 10
 EVENTS_MAX = 15
 COLOR_OK, COLOR_INFO, COLOR_WARN = 0x2ECC71, 0x3498DB, 0xE67E22
 
-MORE = {
-    "expiry": "Providers expiring soon",
-    "connection_limit": "Providers at their connection limit",
-    "reorder_sources": "Channels to reorder",
-    "event": "Events below their healthy threshold",
-    "single_provider": "Single-Provider Channels",
-    "unsourced": "Unsourced Channels",
-    "no_guide": "Channels without guide data",
-    "guide_error": "Guide Sources in error",
+MORE = {  # (one, several)
+    "expiry": ("Provider expiring soon", "Providers expiring soon"),
+    "connection_limit": ("Provider at its connection limit", "Providers at their connection limit"),
+    "reorder_sources": ("Channel to reorder", "Channels to reorder"),
+    "event": ("Event below its healthy threshold", "Events below their healthy threshold"),
+    "single_provider": ("Single-Provider Channel", "Single-Provider Channels"),
+    "unsourced": ("Unsourced Channel", "Unsourced Channels"),
+    "no_guide": ("Channel without guide data", "Channels without guide data"),
+    "guide_error": ("Guide Source in error", "Guide Sources in error"),
 }
+PARTIAL = " (partial data)"
 
 
 def _pct(share):
@@ -52,11 +53,16 @@ def _provider_line(p):
     base = f" (4-week {_pct(p['baseline_healthy_share'])})" if p.get("baseline_healthy_share") is not None else ""
     rate = f", {p['unhealthy_per_hour']:.1f} unhealthy min per hour" if p.get("unhealthy_per_hour") is not None else ""
     head = f"**{p['name']}**: {p['watched_minutes'] / 60:.1f} h watched, {_pct(p['healthy_share'])} healthy{base}{rate}"
+    rate, base = p.get("per_hour"), p.get("baseline_per_hour")
+
+    def vs(key):  # this week's rate per watched hour against the 4 weeks before, when both exist
+        return f", {rate[key]:.1f}/h (4-week {base[key]:.1f}/h)" if rate and base else ""
+
     parts = [
-        f"buffering {p['buffering_minutes']} min",
-        f"slow {p['slow_minutes']} min",
-        _plural(p["failovers_away"], "failover") + " away",
-        _plural(p["connect_failures"], "connect failure"),
+        f"buffering {p['buffering_minutes']} min" + vs("buffering_minutes"),
+        f"slow {p['slow_minutes']} min" + vs("slow_minutes"),
+        _plural(p["failovers_away"], "failover") + " away" + vs("failovers_away"),
+        _plural(p["connect_failures"], "connect failure") + vs("connect_failures"),
     ]
     if p.get("peak_connection_usage") is not None:
         parts.append(f"peak {_pct(p['peak_connection_usage'])} of connections")
@@ -127,6 +133,13 @@ def render(data, grafana_url="", tz_name="UTC"):
     head = {"title": title, "color": COLOR_INFO}
     if grafana_url:
         head["url"] = _grafana_link(grafana_url, data["week"], ZoneInfo(tz_name))
+    if data.get("empty"):
+        head.update(
+            color=COLOR_WARN,
+            description=f"No reliability data for {_week_title(data['week'])}: the figures cover only "
+            f"{data['coverage'] * 100:.1f}% of the week.",
+        )
+        return [{"embeds": [head]}]
     if data["quiet"]:
         watched = sum(p["watched_minutes"] for p in data["providers"])
         healthy = sum(p["healthy_minutes"] for p in data["providers"])
@@ -163,10 +176,14 @@ def render(data, grafana_url="", tz_name="UTC"):
     work = [f"{i}. {item['text']}" for i, item in enumerate(data["worklist"]["items"], 1)]
     if data["worklist"]["more"]:
         work.append(
-            "Also: " + ", ".join(f"{n} {MORE.get(rule, rule)}" for rule, n in sorted(data["worklist"]["more"].items()))
+            "Also: "
+            + ", ".join(f"{n} {MORE[rule][0 if n == 1 else 1]}" for rule, n in sorted(data["worklist"]["more"].items()))
         )
     if work:
         embeds.append({"title": "Worklist", "description": _fit(work, "actions")})
+    if data["partial"]:  # every figure below the headline's warning is partial too
+        for embed in embeds[1:]:
+            embed["title"] += PARTIAL
     return _messages(embeds)
 
 
@@ -186,15 +203,26 @@ def _messages(embeds):
     return messages
 
 
+class SendError(Exception):
+    """Discord refused or could not be reached after `sent` messages had been delivered."""
+
+    def __init__(self, sent, cause):
+        super().__init__(f"{type(cause).__name__} after {sent} delivered")
+        self.sent, self.cause = sent, cause
+
+
 def send(messages, webhook_url, timeout):
-    """Post each message; raises on the first one Discord refuses."""
-    for message in messages:
+    """Post each message; on the first failure raises SendError saying how many were delivered."""
+    for sent, message in enumerate(messages):
         request = urllib.request.Request(
             webhook_url,
             data=json.dumps(message).encode(),
             headers={"Content-Type": "application/json", "User-Agent": "dispatcharr-reliability"},
             method="POST",
         )
-        with urllib.request.urlopen(request, timeout=timeout) as response:
-            if response.status >= 300:
-                raise RuntimeError(f"Discord answered {response.status}")
+        try:
+            with urllib.request.urlopen(request, timeout=timeout) as response:
+                if response.status >= 300:
+                    raise RuntimeError(f"Discord answered {response.status}")
+        except Exception as e:  # its message may carry the webhook URL; callers print only the type
+            raise SendError(sent, e) from None

@@ -53,6 +53,7 @@ class Config:
     port: int
     timeout: float
     refresh_interval: float
+    guide_days: int
     report_enabled: bool
     prometheus_url: str
     tz: ZoneInfo
@@ -80,6 +81,7 @@ class Config:
             port=int(environ.get("PORT", "9105")),
             timeout=float(environ.get("TIMEOUT", "10")),
             refresh_interval=float(environ.get("REFRESH_INTERVAL", "600")),
+            guide_days=int(environ.get("GUIDE_DAYS", "3")),
             report_enabled=_flag(environ.get("REPORT_ENABLED", "true")),
             prometheus_url=environ.get("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/"),
             tz=ZoneInfo(environ.get("TZ", "UTC")),
@@ -94,6 +96,7 @@ class Config:
             settings=Settings(
                 low_viewing_hours=float(environ.get("LOW_VIEWING_HOURS", "2")),
                 coverage_partial=float(environ.get("COVERAGE_PARTIAL", "0.95")),
+                coverage_empty=float(environ.get("COVERAGE_EMPTY", "0.1")),
                 event_min_minutes=int(environ.get("EVENT_MIN_MINUTES", "20")),
                 worklist_max=int(environ.get("WORKLIST_MAX", "5")),
                 expiry_warn_days=float(environ.get("EXPIRY_WARN_DAYS", "14")),
@@ -127,7 +130,7 @@ def refresh(config, state):
     """Read Dispatcharr once; on failure keep serving, with up 0."""
     api = DispatcharrApi(config.dispatcharr_url, config.api_key, config.timeout)
     try:
-        state.inventory = snapshot(api, config.providers)
+        state.inventory = snapshot(api, config.providers, guide_days=config.guide_days)
         state.api_up, state.last_refresh = True, time.time()
     except Exception as e:  # report down, keep serving
         print(f"Dispatcharr API read failed: {type(e).__name__}", file=sys.stderr, flush=True)
@@ -150,16 +153,27 @@ class Reporter:
 
     def __init__(self, config, state):
         self.config, self.state, self.retry_at = config, state, None
+        # Slots at or before this time are not sent: on a first start, the week before has no data.
+        self.not_before = None
+        # (slot, messages not yet delivered, week) after Discord refused part of a report.
+        self.pending = None
 
     def start(self, now=None):
-        """Recover when the last report was sent from Prometheus, so a restart does not send it twice."""
+        """Recover when the last report was sent from Prometheus, so a restart does not send it twice.
+
+        With no report in Prometheus at all (a first start), wait for the next slot rather than report a week
+        there is no data for. If Prometheus cannot be read, send as usual: the send reports its own failure.
+        """
         now = now or datetime.now(self.config.tz)
         try:
             rows = prometheus(self.config).query(f"last_over_time({LAST_REPORT}[{8 * 86400}s])", now.timestamp())
-            if rows:
-                self.state.last_report = max(v for _, v in rows)
         except Exception as e:
             print(f"reading the last report time failed: {type(e).__name__}", file=sys.stderr, flush=True)
+            return
+        if rows:
+            self.state.last_report = max(v for _, v in rows)
+        else:
+            self.not_before = self.due(now).timestamp()
 
     def due(self, now):
         """The most recent scheduled send time at or before `now`."""
@@ -172,14 +186,26 @@ class Reporter:
 
     def tick(self, now):
         due = self.due(now)
-        if self.state.last_report is not None and self.state.last_report >= due.timestamp():
+        slot = due.timestamp()
+        if self.state.last_report is not None and self.state.last_report >= slot:
+            return
+        if self.not_before is not None and slot <= self.not_before:
             return
         if self.retry_at is not None and now < self.retry_at:
             return
-        start, end = week_ending(due.date(), self.config.tz)
+        messages = week = None
         try:
-            send_report(self.config, build(prometheus(self.config), start, end, self.config.tz, self.config.settings))
+            if self.pending and self.pending[0] == slot:
+                _, messages, week = self.pending
+            else:
+                start, end = week_ending(due.date(), self.config.tz)
+                data = build(prometheus(self.config), start, end, self.config.tz, self.config.settings)
+                messages, week = discord.render(data, self.config.grafana_url, self.config.tz_name), data["week"]
+            discord.send(messages, read_webhook(self.config), self.config.timeout)
         except Exception as e:  # never print the webhook URL: it is a credential
+            if isinstance(e, discord.SendError):
+                self.pending = (slot, messages[e.sent :], week)  # a retry resumes; Discord has the rest
+                e = e.cause
             print(
                 f"sending the report failed: {type(e).__name__}; retrying in {self.config.retry_minutes:g} min",
                 file=sys.stderr,
@@ -188,7 +214,9 @@ class Reporter:
             self.state.last_report_success = False
             self.retry_at = now + timedelta(minutes=self.config.retry_minutes)
             return
-        self.state.last_report, self.state.last_report_success, self.retry_at = now.timestamp(), True, None
+        print(f"sent the report for {week['start']} to {week['end']}", flush=True)
+        self.state.last_report, self.state.last_report_success = now.timestamp(), True
+        self.retry_at = self.pending = None
 
 
 def _report_loop(reporter, stop):
