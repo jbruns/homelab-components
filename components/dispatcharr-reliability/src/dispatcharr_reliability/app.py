@@ -17,7 +17,7 @@ from zoneinfo import ZoneInfo
 
 from dispatcharr_reliability import discord
 from dispatcharr_reliability.events import COUNTED, EventCounts
-from dispatcharr_reliability.inventory import DispatcharrApi, snapshot
+from dispatcharr_reliability.inventory import DispatcharrApi, Inventory, snapshot
 from dispatcharr_reliability.metrics import render
 from dispatcharr_reliability.prom import Prometheus
 from dispatcharr_reliability.report import Settings, build, week_ending
@@ -114,7 +114,7 @@ def prometheus(config):
 
 @dataclass
 class State:
-    inventory: object = None
+    inventory: Inventory | None = None
     api_up: bool = False
     last_refresh: float | None = None
     events: EventCounts = field(default_factory=EventCounts)
@@ -178,18 +178,7 @@ class Reporter:
             return
         start, end = week_ending(due.date(), self.config.tz)
         try:
-            data = build(
-                prometheus(self.config),
-                start,
-                end,
-                self.config.tz,
-                self.config.settings,
-            )
-            discord.send(
-                discord.render(data, self.config.grafana_url, self.config.tz_name),
-                read_webhook(self.config),
-                self.config.timeout,
-            )
+            send_report(self.config, build(prometheus(self.config), start, end, self.config.tz, self.config.settings))
         except Exception as e:  # never print the webhook URL: it is a credential
             print(
                 f"sending the report failed: {type(e).__name__}; retrying in {self.config.retry_minutes:g} min",
@@ -199,7 +188,6 @@ class Reporter:
             self.state.last_report_success = False
             self.retry_at = now + timedelta(minutes=self.config.retry_minutes)
             return
-        print(f"sent the report for {data['week']['start']} to {data['week']['end']}", flush=True)
         self.state.last_report, self.state.last_report_success, self.retry_at = now.timestamp(), True, None
 
 
@@ -319,12 +307,17 @@ def report_command(config, args):
         print(json.dumps(messages, indent=2, ensure_ascii=False))
         return 0
     try:
-        discord.send(messages, read_webhook(config), config.timeout)
+        send_report(config, data)
     except Exception as e:  # never print the webhook URL: it is a credential
         print(f"sending the report failed: {type(e).__name__}", file=sys.stderr)
         return 1
-    print(f"sent the report for {data['week']['start']} to {data['week']['end']}")
     return 0
+
+
+def send_report(config, data):
+    """Post the report to Discord; raises if Discord refuses or is unreachable."""
+    discord.send(discord.render(data, config.grafana_url, config.tz_name), read_webhook(config), config.timeout)
+    print(f"sent the report for {data['week']['start']} to {data['week']['end']}", flush=True)
 
 
 def read_webhook(config):
@@ -333,10 +326,9 @@ def read_webhook(config):
 
 
 def last_week_end(config):
-    from datetime import datetime, timedelta
-
+    """The most recent report day (REPORT_WEEKDAY) on or before today, local time."""
     today = datetime.now(config.tz).date()
-    return today - timedelta(days=today.weekday())
+    return today - timedelta(days=(today.weekday() - config.report_weekday) % 7)
 
 
 def main(argv, environ):

@@ -39,15 +39,15 @@ def quiet(rd):
     return {
         "dispatcharr:reliability_coverage:bool": [({}, full)],
         "dispatcharr:uptime:bool": [({}, full)],
-        P + "provider_streams": [({"provider": "prov-a"}, {seen: 10})],
-        P + "provider_expiry_timestamp_seconds": [({"provider": "prov-a"}, {seen: rd.END + 300 * 86400})],
+        "provider:dispatcharr_streams:count": [({"provider": "prov-a"}, {seen: 10})],
+        "provider:dispatcharr_expiry_timestamp_seconds:min": [({"provider": "prov-a"}, {seen: rd.END + 300 * 86400})],
         P + "channel_info": [(info("u1", "One"), {seen: 1})],
         P + "channel_sources": [({"channel_uuid": "u1"}, {seen: 2})],
         P + "channel_providers": [({"channel_uuid": "u1"}, {seen: 2})],
         P + "channel_other_sources": [({"channel_uuid": "u1"}, {seen: 0})],
         P + "channel_guide_assigned": [({"channel_uuid": "u1"}, {seen: 1})],
         P + "channel_guide_programs": [({"channel_uuid": "u1", "guide_source": "prov-a"}, {seen: 12})],
-        P + 'guide_source_status{status="error"}': [
+        "guide_source:dispatcharr_refresh_error:bool": [
             ({"guide_source": "prov-a", "status": "error"}, rd.run(rd.START + rd.MIN, rd.WEEK, 0))
         ],
         P + "guide_source_status": [
@@ -70,7 +70,7 @@ def test_a_week_where_everything_worked_is_quiet_with_an_empty_worklist(fake_pro
 
 def test_guide_section_reports_status_error_time_staleness_and_coverage(fake_prometheus, quiet, rd, capsys):
     seen = rd.END - 60
-    quiet[P + 'guide_source_status{status="error"}'].append(
+    quiet["guide_source:dispatcharr_refresh_error:bool"].append(
         (
             {"guide_source": "free", "status": "error"},
             {**rd.run(rd.START + rd.MIN, rd.WEEK, 0), **rd.run(rd.at(2, 0), 30 * 60)},
@@ -102,7 +102,7 @@ def items(data):
 
 def test_worklist_lists_expiry_capacity_unsourced_single_provider_and_guide_gaps(fake_prometheus, quiet, rd, capsys):
     seen = rd.END - 60
-    quiet[P + "provider_expiry_timestamp_seconds"] = [({"provider": "prov-a"}, {seen: rd.END + 10 * 86400})]
+    quiet["provider:dispatcharr_expiry_timestamp_seconds:min"] = [({"provider": "prov-a"}, {seen: rd.END + 10 * 86400})]
     quiet["provider:dispatcharr_connection_usage:ratio"] = [({"provider": "prov-a"}, rd.run(rd.at(1, 20), 7, 1.0))]
     quiet[P + "channel_info"] += [
         (info("u3", "Empty"), {seen: 1}),

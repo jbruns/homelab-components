@@ -22,10 +22,10 @@ COVERAGE = "dispatcharr:reliability_coverage:bool"
 UPTIME = "dispatcharr:uptime:bool"
 MEMORY = "dispatcharr:memory_usage:ratio"
 START_TIME = "dispatcharr:start_time:seconds"
-EVENTS = "dispatcharr_reliability_events_total"
-PROVIDER_ERROR = 'dispatcharr_reliability_provider_status{status="error"}'
-PROVIDER_STREAMS = "dispatcharr_reliability_provider_streams"
-PROVIDER_EXPIRY = "dispatcharr_reliability_provider_expiry_timestamp_seconds"
+EVENTS = "dispatcharr:events:increase1m"
+PROVIDER_ERROR = "provider:dispatcharr_refresh_error:bool"
+PROVIDER_STREAMS = "provider:dispatcharr_streams:count"
+PROVIDER_EXPIRY = "provider:dispatcharr_expiry_timestamp_seconds:min"
 CHANNEL_INFO = "dispatcharr_reliability_channel_info"
 CHANNEL_PROVIDERS = "dispatcharr_reliability_channel_providers"
 CHANNEL_OTHER_SOURCES = "dispatcharr_reliability_channel_other_sources"
@@ -34,7 +34,7 @@ CHANNEL_SOURCES = "dispatcharr_reliability_channel_sources"
 CHANNEL_GUIDE_ASSIGNED = "dispatcharr_reliability_channel_guide_assigned"
 CHANNEL_GUIDE_PROGRAMS = "dispatcharr_reliability_channel_guide_programs"
 GUIDE_STATUS = "dispatcharr_reliability_guide_source_status"
-GUIDE_ERROR = 'dispatcharr_reliability_guide_source_status{status="error"}'
+GUIDE_ERROR = "guide_source:dispatcharr_refresh_error:bool"
 GUIDE_UPDATED = "dispatcharr_reliability_guide_source_updated_timestamp_seconds"
 DAY = 86400
 
@@ -84,19 +84,11 @@ def _total(rows):
 
 
 def counter_steps(prom, start, end):
-    """[(labels, [(t, increment)])] of each events counter within (start, end], tolerating resets and new series."""
-    out = []
-    for labels, points in prom.query_range(EVENTS, start - 10 * MINUTE, end, MINUTE):
-        steps, previous = [], None
-        for t, value in points:
-            if previous is None:
-                if t > start:  # the series was born inside the week; its first value is all new
-                    steps.append((t, value))
-            elif t > start:
-                steps.append((t, value - previous if value >= previous else value))
-            previous = value
-        out.append((labels, [(t, inc) for t, inc in steps if inc]))
-    return out
+    """[(labels, [(t, events)])] for each minute within (start, end] with events, from the per-minute events rule."""
+    return [
+        (labels, [(t, v) for t, v in points if v])
+        for labels, points in prom.query_range(EVENTS, start + MINUTE, end, MINUTE)
+    ]
 
 
 def counter_increases(prom, start, end):

@@ -107,8 +107,8 @@ down is lost, so count this component's uptime in the data coverage rule below.
 
 ## Recording rules the report reads
 
-The consuming Prometheus defines these from the exporter plugin's metrics, and from its own container and Probe
-metrics. Each per-Channel rule carries `channel_uuid`, `channel_number`, `channel_name` and `provider` (the exporter's
+The consuming Prometheus defines these from the exporter plugin's metrics, this component's metrics, and its own
+container and Probe metrics. Each per-Channel rule carries `channel_uuid`, `channel_number`, `channel_name` and `provider` (the exporter's
 M3U account label). Each is 1 or 0 while the Channel is live with at least one viewer, and absent otherwise. The
 report counts minutes by summing a rule at a one-minute step (`sum_over_time(rule[<range>:60s])`), so a dashboard
 that sums the same rules shows the same figures.
@@ -126,6 +126,11 @@ that sums the same rules shows the same figures.
 | `dispatcharr:uptime:bool` | Dispatcharr's Uptime. |
 | `dispatcharr:memory_usage:ratio` | Dispatcharr's memory working set over its limit. |
 | `dispatcharr:start_time:seconds` | Dispatcharr's container start time. A change is a restart. |
+| `dispatcharr:events:increase1m` | Each `dispatcharr_reliability_events_total` series' increase in the minute, counting a reset or a new series from zero. Absent in minutes without events. |
+| `provider:dispatcharr_refresh_error:bool{provider}` | 1 while the Provider's M3U refresh is in error. |
+| `provider:dispatcharr_streams:count{provider}` | Streams the Provider lists. |
+| `provider:dispatcharr_expiry_timestamp_seconds:min{provider}` | The Provider's earliest subscription expiry. |
+| `guide_source:dispatcharr_refresh_error:bool{guide_source}` | 1 while the Guide Source is in error. |
 
 ## The report
 

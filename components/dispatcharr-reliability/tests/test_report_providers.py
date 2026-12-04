@@ -38,7 +38,7 @@ def week(rd):
         S: [(a, rd.run(game + 40 * 60, 10))],
         OB: [],
         HOB: [],
-        "dispatcharr_reliability_events_total": [
+        "dispatcharr:events:increase1m": [
             (
                 {
                     "event": "channel_failover",
@@ -48,7 +48,7 @@ def week(rd):
                     "reason": "buffering_timeout",
                     "guide_source": "",
                 },
-                rd.counter(game + 46 * 60, [(game + 46 * 60, 1), (game + 70 * 60, 1)]),
+                rd.increments([(game + 46 * 60, 1), (game + 70 * 60, 1)]),
             ),
             (
                 {
@@ -59,24 +59,24 @@ def week(rd):
                     "reason": "connection_failed",
                     "guide_source": "",
                 },
-                rd.counter(rd.START - 3600, [(rd.START - 3600, 4), (game, 1)]),
+                rd.increments([(rd.START - 3600, 4), (game, 1)]),
             ),
         ],
         "provider:dispatcharr_connection_usage:ratio": [
             ({"provider": "prov-a"}, {**rd.run(game, 120, 0.5), **rd.run(game + 10 * 60, 3, 1.0)}),
         ],
-        'dispatcharr_reliability_provider_status{status="error"}': [
+        "provider:dispatcharr_refresh_error:bool": [
             ({"provider": "prov-a", "status": "error"}, rd.run(rd.START + rd.MIN, rd.WEEK, 0)),
             (
                 {"provider": "prov-b", "status": "error"},
                 {**rd.run(rd.START + rd.MIN, rd.WEEK, 0), **rd.run(rd.at(3, 4), 30)},
             ),
         ],
-        "dispatcharr_reliability_provider_streams": [
+        "provider:dispatcharr_streams:count": [
             ({"provider": "prov-a"}, {rd.START - 60: 100, rd.END - 60: 90}),
             ({"provider": "prov-b"}, {rd.START - 60: 50, rd.END - 60: 50}),
         ],
-        "dispatcharr_reliability_provider_expiry_timestamp_seconds": [
+        "provider:dispatcharr_expiry_timestamp_seconds:min": [
             ({"provider": "prov-a"}, {rd.END - 60: rd.END + 10 * 86400}),
         ],
         "dispatcharr:reliability_coverage:bool": [

@@ -13,7 +13,7 @@ INFO = "dispatcharr_reliability_channel_info"
 LIVE = "dispatcharr_reliability_live_program"
 PROVIDERS = "dispatcharr_reliability_channel_providers"
 OTHERS = "dispatcharr_reliability_channel_other_sources"
-EVENTS = "dispatcharr_reliability_events_total"
+EVENTS = "dispatcharr:events:increase1m"
 
 
 def report(prom_url, capsys):
@@ -93,7 +93,7 @@ def week(rd):
                     "reason": "buffering_timeout",
                     "guide_source": "",
                 },
-                rd.counter(fight + 3300, [(fight + 3300, 1)]),
+                rd.increments([(fight + 3300, 1)]),
             ),
             (
                 {
@@ -104,7 +104,7 @@ def week(rd):
                     "reason": "buffering_timeout",
                     "guide_source": "",
                 },
-                rd.counter(game + 141 * 60, [(game + 141 * 60, 1)]),
+                rd.increments([(game + 141 * 60, 1)]),
             ),
         ],
     }

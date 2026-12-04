@@ -22,10 +22,6 @@ def channel(uuid, name, provider, number="1"):
     return {"channel_uuid": uuid, "channel_name": name, "channel_number": number, "provider": provider}
 
 
-def counter(first_value_at, increments):
-    """A counter series: {ts: running total} for [(ts, increment)], sampled each minute until END."""
-    points, total, changes = {}, 0, dict(increments)
-    for t in range(first_value_at, END + 1, MIN):
-        total += changes.get(t, 0)
-        points[t] = total
-    return points
+def increments(steps):
+    """The events rule: {ts: events in the minute ending ts} for [(ts, count)]; absent in minutes without any."""
+    return dict(steps)
