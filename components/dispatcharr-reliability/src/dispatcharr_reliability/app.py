@@ -157,12 +157,14 @@ class Reporter:
         self.not_before = None
         # (slot, messages not yet delivered, week) after Discord refused part of a report.
         self.pending = None
+        # Whether the last report time has been read from Prometheus: until it has, nothing is sent.
+        self.recovered = False
 
     def start(self, now=None):
         """Recover when the last report was sent from Prometheus, so a restart does not send it twice.
 
         With no report in Prometheus at all (a first start), wait for the next slot rather than report a week
-        there is no data for. If Prometheus cannot be read, send as usual: the send reports its own failure.
+        there is no data for. If Prometheus cannot be read, each tick tries again before sending anything.
         """
         now = now or datetime.now(self.config.tz)
         try:
@@ -174,6 +176,7 @@ class Reporter:
             self.state.last_report = max(v for _, v in rows)
         else:
             self.not_before = self.due(now).timestamp()
+        self.recovered = True
 
     def due(self, now):
         """The most recent scheduled send time at or before `now`."""
@@ -185,6 +188,10 @@ class Reporter:
         return slot if slot <= local else slot - timedelta(days=7)
 
     def tick(self, now):
+        if not self.recovered:
+            self.start(now)
+            if not self.recovered:
+                return
         due = self.due(now)
         slot = due.timestamp()
         if self.state.last_report is not None and self.state.last_report >= slot:

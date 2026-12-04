@@ -95,7 +95,10 @@ def test_the_guide_endpoints_answer_with_the_fields_used(upstream):
     key = seeded(dispatcharr)
     assert isinstance(call(dispatcharr.url, "/api/epg/sources/", key=key), list)
     assert isinstance(call(dispatcharr.url, "/api/epg/epgdata/", key=key), list)
-    assert "data" in call(dispatcharr.url, "/api/epg/grid/", key=key)
+    assert "data" in call(dispatcharr.url, "/api/epg/grid/?days=3", key=key)
+    with pytest.raises(urllib.error.HTTPError) as refused:  # it reads `days`: a bad one is refused, not ignored
+        call(dispatcharr.url, "/api/epg/grid/?days=soon", key=key)
+    assert refused.value.code == 400
 
 
 @pytest.mark.contract

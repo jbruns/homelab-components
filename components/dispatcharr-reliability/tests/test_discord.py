@@ -148,6 +148,8 @@ def test_provider_lines_carry_the_scorecard_against_its_baseline_and_mark_too_li
     assert "1 connect failure, 0.3/h (4-week 0.0/h)" in text
     assert "3 min at the connection limit" in text and "90 streams (-10)" in text and "expires in 10 days" in text
     assert "**prov-b**: 1.0 h watched, 100% healthy" in text and "too little viewing to judge" in text
+    # Rates are left out where there is too little viewing to judge them.
+    assert "buffering 0 min, slow 0 min, 0 failovers away, 0 connect failures, 50 streams" in text
 
 
 def test_event_guide_and_worklist_lines(fake_prometheus, week, capsys):

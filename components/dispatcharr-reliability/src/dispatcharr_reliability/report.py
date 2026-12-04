@@ -487,7 +487,7 @@ def worklist(prom, start, end, data, settings):
             add(
                 "reorder_sources",
                 name[uuid],
-                nxt,
+                nxt / BASELINE_WEEKS,  # per week, like the other impacts
                 f"Reorder the Sources on {name[uuid]}: it played its second Source for {round(nxt)} of "
                 f"{round(total)} watched minutes over 4 weeks.",
             )

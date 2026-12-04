@@ -149,7 +149,8 @@ def test_worklist_suggests_reordering_a_channel_that_played_its_backup_more_than
     quiet[ON] = [(two, rd.run(base, 300, step=300))]
     quiet[HON] = [(two, rd.run(base, 300, step=300))]
     data = report(fake_prometheus(quiet).url, capsys)
-    assert ("reorder_sources", "One") in items(data)
+    reorder = [i for i in data["worklist"]["items"] if i["rule"] == "reorder_sources"]
+    assert [(i["subject"], i["impact"]) for i in reorder] == [("One", 75)]  # 300 minutes over 4 weeks, per week
 
 
 def test_worklist_compares_the_primary_with_the_next_source_not_with_later_ones(fake_prometheus, quiet, rd, capsys):

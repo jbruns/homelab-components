@@ -1,5 +1,6 @@
 """When the running process sends the weekly report, and what /metrics says about the last attempt."""
 
+import dataclasses
 import json
 import threading
 from contextlib import contextmanager
@@ -153,3 +154,19 @@ def test_a_retry_after_discord_refuses_part_of_a_report_sends_only_the_rest(fake
     assert len(received) == 2
     assert received[0]["embeds"][0]["title"].startswith("Live TV reliability")
     assert not received[1]["embeds"][0]["title"].startswith("Live TV reliability")
+
+
+def test_when_prometheus_is_down_at_start_it_waits_to_learn_whether_the_week_was_sent(
+    fake_prometheus, http_server, tmp_path
+):
+    received, hook = discord(http_server, tmp_path)
+    down = http_server(lambda *a: (503, b""))
+    with running(down.url, hook) as (server, url):
+        server.reporter.start(now=MONDAY_8 + timedelta(hours=1))
+        server.reporter.tick(MONDAY_8 + timedelta(hours=1))
+        assert received == []  # it cannot tell whether this week went out
+        # Prometheus is back and says this week's report was sent already: nothing to resend.
+        back = prom_with_last_report(fake_prometheus, MONDAY_8 + timedelta(minutes=2))
+        server.reporter.config = dataclasses.replace(server.reporter.config, prometheus_url=back)
+        server.reporter.tick(MONDAY_8 + timedelta(hours=2))
+    assert received == []

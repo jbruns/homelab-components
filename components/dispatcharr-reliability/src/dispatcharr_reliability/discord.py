@@ -53,10 +53,13 @@ def _provider_line(p):
     base = f" (4-week {_pct(p['baseline_healthy_share'])})" if p.get("baseline_healthy_share") is not None else ""
     rate = f", {p['unhealthy_per_hour']:.1f} unhealthy min per hour" if p.get("unhealthy_per_hour") is not None else ""
     head = f"**{p['name']}**: {p['watched_minutes'] / 60:.1f} h watched, {_pct(p['healthy_share'])} healthy{base}{rate}"
-    rate, base = p.get("per_hour"), p.get("baseline_per_hour")
+    now_rates, past_rates = p.get("per_hour"), p.get("baseline_per_hour")
 
-    def vs(key):  # this week's rate per watched hour against the 4 weeks before, when both exist
-        return f", {rate[key]:.1f}/h (4-week {base[key]:.1f}/h)" if rate and base else ""
+    def vs(key):
+        """This week's rate per watched hour against the 4 weeks before, when both exist and say something."""
+        if p["low_viewing"] or not (now_rates and past_rates) or not (now_rates[key] or past_rates[key]):
+            return ""
+        return f", {now_rates[key]:.1f}/h (4-week {past_rates[key]:.1f}/h)"
 
     parts = [
         f"buffering {p['buffering_minutes']} min" + vs("buffering_minutes"),
