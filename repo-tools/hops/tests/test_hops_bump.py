@@ -335,3 +335,19 @@ def test_bump_works_from_the_default_branch_and_without_a_validate_command(hops,
     create = checkout.calls("gh")[-1]
     assert create["argv"][create["argv"].index("--base") + 1] == "trunk"
     assert "Not validated (hosts.yaml declares no validate)" in create["stdin"]
+
+
+def test_bump_of_an_included_service_works_when_the_temp_directory_is_a_symlink(
+    hops, checkout, registry, tmp_path, monkeypatch
+):
+    # macOS: $TMPDIR is under /var, a symlink to /private/var, and an included file's path comes back resolved.
+    real = tmp_path / "real-tmp"
+    real.mkdir()
+    link = tmp_path / "link-tmp"
+    link.symlink_to(real, target_is_directory=True)
+    monkeypatch.setattr("tempfile.tempdir", str(link))
+    registry._digests["11.8.10"] = DIGEST_4
+    outcome = hops("bump", "nextcloud/mariadb", "11.8.10")
+    assert outcome.code == 0, outcome.err
+    wt = checkout.root / ".worktrees" / "bump-mariadb-11.8.10"
+    assert f"image: mariadb:11.8.10@{DIGEST_4}\n" in (wt / "tn/nextcloud/mariadb/service.yaml").read_text()

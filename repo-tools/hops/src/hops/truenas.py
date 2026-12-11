@@ -247,9 +247,20 @@ FREE_TEXT = {
     "cmdline",  # smb, sharing.smb, process command lines
     "httpproxy",  # network.configuration: a proxy's credentials need no scheme to be there
 }
+
+
+def fingerprint(text: str) -> str:
+    return f"[REDACTED sha256:{hashlib.sha256(text.encode()).hexdigest()[:12]}]"
+
+
 # Reads whose `command` (a string) is masked with a fingerprint, so an audit can check it against the
 # command a consuming repo declares without seeing it: [REDACTED sha256:<first 12 hex digits>].
 FINGERPRINTED_COMMANDS = ("cronjob.", "initshutdownscript.")
+# Reads whose sudo command lists are fingerprinted the same way, one fingerprint per command.
+FINGERPRINTED_SUDO = ("user.", "group.")
+SUDO_FIELDS = ("sudo_commands", "sudo_commands_nopasswd")
+# ssh.config fields that a credential name matches but that hold group and user names.
+SSH_NAMES = ("password_login_groups", "password_login_users")
 # A UDEV tunable's value is a udev rule, free text; SYSCTL and ZFS values are plain settings.
 TUNABLE_TEXT = ("value", "orig_value")
 
@@ -315,7 +326,9 @@ def redact(data, method: str = ""):
     provider = method.startswith("cloudsync.credentials.")
     tunable = method.startswith("tunable.")
     secret = SECRET_NAMES + (("file",) if method.startswith("kerberos.keytab.") else ())
-    fingerprint = method.startswith(FINGERPRINTED_COMMANDS)
+    commands = method.startswith(FINGERPRINTED_COMMANDS)
+    sudo = method.startswith(FINGERPRINTED_SUDO)
+    shown = SSH_NAMES if method.startswith("ssh.") else ()
 
     def walk(x):
         if isinstance(x, str):
@@ -330,12 +343,16 @@ def redact(data, method: str = ""):
             name = str(k).lower()
             if name == "job" and isinstance(v, dict):
                 out[k] = walk(job_status(v))
+            elif name in shown:
+                out[k] = walk(v)
+            elif sudo and name in SUDO_FIELDS and isinstance(v, list) and all(isinstance(c, str) for c in v):
+                out[k] = [fingerprint(c) for c in v]
             elif v is not None and not isinstance(v, bool) and any(s in name for s in secret):
                 out[k] = REDACTED
             elif udev and name in TUNABLE_TEXT:
                 out[k] = REDACTED
-            elif fingerprint and name == "command" and isinstance(v, str):
-                out[k] = f"[REDACTED sha256:{hashlib.sha256(v.encode()).hexdigest()[:12]}]"
+            elif commands and name == "command" and isinstance(v, str):
+                out[k] = fingerprint(v)
             elif name in FREE_TEXT and isinstance(v, (str, list)):
                 out[k] = REDACTED
             elif provider and name in PROVIDER_FIELDS and isinstance(v, dict):
