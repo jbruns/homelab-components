@@ -136,8 +136,11 @@ def run(args, ctx) -> int:
     base = f"origin/{branch_name}"
     stack_root = ctx.stack_root
     with tempfile.TemporaryDirectory(prefix="hops-bump-") as tmp:
-        service = declared_at(root, base, stack_root, Path(tmp)).resolve_one(args.service)
-        service_file = service.file.relative_to(tmp)
+        # Resolved: an included file's path comes back resolved, and the temp directory may be reached through a
+        # symlink (macOS's /var).
+        scratch = Path(tmp).resolve()
+        service = declared_at(root, base, stack_root, scratch).resolve_one(args.service)
+        service_file = service.file.resolve().relative_to(scratch)
     image = service.image
     if not image or not image.tag:
         raise UsageError(f"{service.key} has no image with a tag to bump")

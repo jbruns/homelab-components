@@ -820,3 +820,63 @@ def test_redact_params_masks_secret_filters_inside_options_too():
         {"filters": [["attributes.pass", "~", "[REDACTED]"]], "count": True},
         ["enabled", "=", True],
     ]
+
+
+@pytest.mark.parametrize(
+    ("method", "params", "result"),
+    [
+        ("sharing.smb.getacl", ['{"share_name": "media"}'], {"share_name": "media", "share_acl": []}),
+        ("boot.get_state", [], {"name": "boot-pool", "healthy": True}),
+        ("system.general.ui_certificate_choices", [], {"1": "truenas_default"}),
+    ],
+)
+def test_call_accepts_the_named_reads_outside_the_suffix_convention(hops_tn, server, method, params, result):
+    server.methods[method] = lambda *a: result
+    code, out, _ = hops_tn("truenas", "call", method, *params)
+    assert code == 0 and json.loads(out) == result
+
+
+@pytest.mark.parametrize("method", ["sharing.smb.setacl", "boot.attach", "system.general.update"])
+def test_the_named_reads_admit_no_write_beside_them(hops_tn, server, method):
+    code, _, _ = hops_tn("truenas", "call", method)
+    assert code == 2 and server.connects == []
+
+
+def test_ssh_password_login_names_are_shown_and_its_keys_stay_masked():
+    result = {
+        "password_login_groups": ["admins"],
+        "password_login_users": ["operator"],
+        "passwordauth": True,
+        "privatekey": "-----BEGIN",
+        "host_rsa_key": "abc",
+    }
+    assert truenas.redact(result, "ssh.config") == {
+        "password_login_groups": ["admins"],
+        "password_login_users": ["operator"],
+        "passwordauth": True,
+        "privatekey": "[REDACTED]",
+        "host_rsa_key": "[REDACTED]",
+    }
+    # The exemption belongs to ssh.config alone.
+    assert truenas.redact({"password_login_groups": ["x"]}, "user.query") == {"password_login_groups": "[REDACTED]"}
+
+
+@pytest.mark.parametrize("method", ["user.query", "user.get_instance", "group.query"])
+def test_sudo_commands_are_fingerprinted_one_by_one(method):
+    def fp(command):
+        return f"[REDACTED sha256:{hashlib.sha256(command.encode()).hexdigest()[:12]}]"
+
+    result = [{"id": 1, "sudo_commands": [], "sudo_commands_nopasswd": ["/usr/bin/docker", "ALL"], "unixhash": "$6$x"}]
+    assert truenas.redact(result, method) == [
+        {
+            "id": 1,
+            "sudo_commands": [],
+            "sudo_commands_nopasswd": [fp("/usr/bin/docker"), fp("ALL")],
+            "unixhash": "[REDACTED]",
+        }
+    ]
+    # Anywhere else the field is still free text, masked whole.
+    assert truenas.redact({"sudo_commands": ["/bin/x"]}, "pool.query") == {"sudo_commands": "[REDACTED]"}
+    # A value that is not a list of strings is masked whole.
+    assert truenas.redact({"sudo_commands": "ALL"}, method) == {"sudo_commands": "[REDACTED]"}
+    assert truenas.redact({"sudo_commands": [{"a": "b"}]}, method) == {"sudo_commands": "[REDACTED]"}

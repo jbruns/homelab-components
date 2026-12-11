@@ -293,8 +293,12 @@ configured API key scrubbed. The key to scrub is read straight from `HOPS_<NAME>
 invalid or missing URL cannot switch scrubbing off.
 
 - **Read methods only:** `*.query`, `*.get_instance`, `*.config`, plus `system.info`,
-  `system.version`, `pool.dataset.details`, `alert.list`, `docker.status`, `filesystem.stat` and
-  `filesystem.getacl`. The scoped key can create and delete its own API keys, so `api_key.*` writes
+  `system.version`, `pool.dataset.details`, `alert.list`, `docker.status`, `filesystem.stat`,
+  `filesystem.getacl`, `sharing.smb.getacl` (a share's ACL entries; its one parameter is
+  `{"share_name": "<name>"}` and no other key is accepted), `boot.get_state` (the boot pool, which
+  `pool.query` leaves out) and `system.general.ui_certificate_choices` (the ids and names of the
+  certificates the UI can use; TrueNAS itself masks `system.general.config`'s `ui_certificate`, so the
+  chosen one is known only when there is a single choice). The scoped key can create and delete its own API keys, so `api_key.*` writes
   are refused like any other write.
 - **Allowed namespaces only.** The `*.query`/`*.get_instance`/`*.config` reads must be in one of:
   - storage: `pool`, `pool.dataset`, `pool.snapshot`, `pool.snapshottask`, `pool.scrub`,
@@ -322,7 +326,8 @@ invalid or missing URL cannot switch scrubbing off.
 - **Redaction**, as defense in depth behind the allowlist. A field whose name contains
   `credential`, `key`, `pass`, `pwd`, `bindpw`, `secret`, `token`, `salt`, `hash` or `community`
   prints as `"[REDACTED]"` (`null` stays `null`, and a boolean such as `ssh.config`'s
-  `passwordauth` stays visible, as it holds no secret). So `user.query`'s `unixhash`, `smbhash`
+  `passwordauth` stays visible, as it holds no secret; so do `ssh.config`'s
+  `password_login_groups` and `password_login_users`, which hold group and user names). So `user.query`'s `unixhash`, `smbhash`
   and `sshpubkey`, `ssh.config`'s host keys, `certificate.query`'s `privatekey`, `api_key.query`'s
   `key` and `system.advanced.config`'s `sed_passwd` print as `"[REDACTED]"` when set and `null`
   when not. For `cloudsync.credentials.*`, every field of `attributes`/`provider` except `type` is
@@ -337,6 +342,9 @@ invalid or missing URL cannot switch scrubbing off.
   `command` prints as `"[REDACTED sha256:<12 hex digits>]"`, the first 12 hex digits of the SHA-256 of
   the command, so an audit can check it against the command the consuming repo declares
   (`printf %s "$command" | sha256sum | cut -c1-12`) without printing it. Their `script` is redacted.
+- **Sudo commands are fingerprinted too.** For `user.*` and `group.*`, `sudo_commands` and
+  `sudo_commands_nopasswd` print as a list with one such fingerprint per command, in the Host's order.
+  A value that is not a list of strings is redacted whole, as it is in every other method.
 - **Embedded jobs.** A task's `job` object (any dict under a `job` key, at any depth, e.g. in
   `cloudsync.query` or `replication.query`) keeps only `id`, `method`, `state`,
   `progress.percent`, `time_started` and `time_finished`; its other keys (`logs_excerpt`, `error`,

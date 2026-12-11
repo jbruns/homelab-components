@@ -17,6 +17,9 @@ READ_METHODS = {
     "docker.status",
     "filesystem.stat",
     "filesystem.getacl",
+    "sharing.smb.getacl",  # a share's ACEs: who, permission and type
+    "boot.get_state",  # the boot pool, which pool.query leaves out
+    "system.general.ui_certificate_choices",  # certificate ids and names
 }
 # Fail closed: only these namespaces' reads, plus READ_METHODS, suited to Host-hygiene gaps and to
 # auditing the Host's configuration, each checked against the 25.10 schema for secret-bearing fields
@@ -66,6 +69,8 @@ NAMESPACES = {
 # fields TrueNAS's own masking keys on, or rename a secret. `extra` is refused: it switches on
 # per-method data (e.g. disk.query's SED passwords).
 QUERY_OPTIONS = {"order_by", "count", "get", "offset", "limit"}
+# Methods whose dict parameter is an argument, not query options, and the only keys it may have.
+ARGUMENT_KEYS = {"sharing.smb.getacl": {"share_name"}}
 README = "hops' README.md (truenas call)"
 READS = ", ".join(f"*{m}" for m in READ_SUFFIXES) + ", " + ", ".join(sorted(READ_METHODS))
 METHOD = re.compile(r"[a-z0-9_]+(\.[a-z0-9_]+)+")
@@ -93,10 +98,13 @@ def is_allowed(method: str) -> bool:
     return method in READ_METHODS or method.rsplit(".", 1)[0] in NAMESPACES
 
 
-def check_query_options(options: dict) -> None:
+def check_query_options(options: dict, method: str = "") -> None:
     """Refuse query options other than filtering, ordering and counting, before connecting. The message names
     the allowed options, never the refused ones: a caller-supplied name may be anything, e.g. a secret."""
-    if set(options) - QUERY_OPTIONS:
+    if method in ARGUMENT_KEYS:
+        if set(options) - ARGUMENT_KEYS[method]:
+            raise UsageError(f"an argument is refused; allowed: {', '.join(sorted(ARGUMENT_KEYS[method]))}")
+    elif set(options) - QUERY_OPTIONS:
         raise UsageError(
             f"a query option is refused; allowed: {', '.join(sorted(QUERY_OPTIONS))}; "
             "select the fields you need from the output instead"
@@ -123,7 +131,7 @@ class Backend:
             )
         for param in params:
             if isinstance(param, dict):
-                check_query_options(param)
+                check_query_options(param, method)
 
     def open(self) -> None:
         self.ctx.truenas.open()
