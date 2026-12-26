@@ -7,6 +7,9 @@ reports 0, where cAdvisor drops it.
 It also reports containers left under Compose's temporary `<12-hex id>_<name>` name, which an interrupted recreate
 leaves behind. cAdvisor keeps a container's first name, so it can't.
 
+And it reports Docker's per-container `State.OOMKilled` for every container: a signal independent of cAdvisor's
+OOM counter, which reads the kernel log and reports 0 when it can't.
+
 `python -m container_health_exporter` serves /metrics and /healthz; `... healthcheck` probes /healthz.
 """
 
@@ -80,13 +83,10 @@ def _labels(pairs):
 
 
 class Collector:
-    """Builds /metrics from the Docker Engine API, remembering which stopped containers define a health check."""
+    """Builds /metrics from the Docker Engine API: one list, then one inspect per container."""
 
     def __init__(self, config):
         self.config = config
-        # Whether a container defines a health check, by container ID. Running containers show it in their
-        # status ("Up 2 hours (healthy)"); stopped ones need an inspect, done once per ID.
-        self._has_check = {}
         self._lock = threading.Lock()
         self._in_flight = None
 
@@ -108,19 +108,23 @@ class Collector:
         key, value = self.config.ignore_label
         return key in labels and (value is None or labels[key] == value)
 
-    def _health(self, container):
-        """'healthy' | 'unhealthy' | 'starting' | 'stopped', or None without a health check."""
+    @staticmethod
+    def _health(container, inspected):
+        """'healthy' | 'unhealthy' | 'starting' | 'stopped', or None without a health check (or, for a stopped
+        container, without an inspect to tell).
+
+        A running container shows its health in its status ("Up 2 hours (healthy)"); a stopped one has a health
+        check if its inspect declares one."""
         status = container.get("Status") or ""
         if container.get("State") == "running":
             for state in ("unhealthy", "healthy", "starting"):
                 if f"({state}" in status or f"health: {state}" in status:
                     return state
             return None
-        cid = container["Id"]
-        if cid not in self._has_check:
-            test = (self._get(f"/containers/{cid}/json").get("Config") or {}).get("Healthcheck", {}).get("Test") or []
-            self._has_check[cid] = bool(test) and test[0] != "NONE"
-        return "stopped" if self._has_check[cid] else None
+        if inspected is None:
+            return None
+        test = (inspected.get("Config") or {}).get("Healthcheck", {}).get("Test") or []
+        return "stopped" if test and test[0] != "NONE" else None
 
     def collect(self):
         """The /metrics body for one scrape. Overlapping scrapes share one collection instead of each running one."""
@@ -157,9 +161,8 @@ class Collector:
             "# TYPE container_healthy gauge",
         ]
         leftovers = []
-        live = set()
+        oom = []
         for container in containers:
-            live.add(container["Id"])
             labels = container.get("Labels") or {}
             if self._ignored(labels):
                 continue
@@ -167,14 +170,19 @@ class Collector:
             own = [("container", name), ("stack", labels.get("com.docker.compose.project", ""))]
             if LEFTOVER.match(name):
                 leftovers.append([*own, ("service", labels.get("com.docker.compose.service", ""))])
+            pairs = own + [(_metric_label(label), labels.get(label, "")) for label in self.config.container_labels]
+            # A failed inspect hides only what needs it: the OOM flag, and a stopped container's health check.
             try:
-                state = self._health(container)
+                inspected = self._get(f"/containers/{container['Id']}/json")
             except Exception as e:
                 print(f"inspect failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
-                continue
+                inspected = None
+            if inspected is not None:
+                killed = bool((inspected.get("State") or {}).get("OOMKilled"))
+                oom.append(f"container_oom_killed{{{_labels(pairs)}}} {int(killed)}")
+            state = self._health(container, inspected)
             if state is None:
                 continue
-            pairs = own + [(_metric_label(label), labels.get(label, "")) for label in self.config.container_labels]
             lines.append(f"container_healthy{{{_labels(pairs)}}} {int(state == 'healthy')}")
         lines += [
             "# HELP container_leftover_name 1 for a container still named <id>_<name> by an interrupted Compose"
@@ -182,8 +190,11 @@ class Collector:
             "# TYPE container_leftover_name gauge",
         ]
         lines += [f"container_leftover_name{{{_labels(pairs)}}} 1" for pairs in leftovers]
-        for cid in set(self._has_check) - live:
-            del self._has_check[cid]
+        lines += [
+            "# HELP container_oom_killed 1 if the kernel OOM-killed a process in the container since it last started.",
+            "# TYPE container_oom_killed gauge",
+            *oom,
+        ]
         return "\n".join(lines) + "\n"
 
 

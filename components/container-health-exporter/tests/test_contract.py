@@ -42,6 +42,10 @@ def dind_containers(upstream):
     run("stopped-plain", start=False)
     run("ignored", "--label", "example.ignore=yes", "--health-cmd", "true", *HEALTH)
     run("0123456789ab_web", "--health-cmd", "true", *HEALTH)
+    # A child grows until the kernel kills it at the 16M limit (no swap); the shell, the main process, lives on.
+    oom = ["--memory", "16m", "--memory-swap", "16m"]
+    grow = ["sh", "-c", "tail /dev/zero; sleep 3600"]
+    in_dind(docker, "run", "--detach", "--name", "oom-child", *stack, *oom, BUSYBOX, *grow)
     _created.add(docker.url)
     settled = "healthy\nunhealthy\nhealthy\n"
     deadline = time.monotonic() + 60
@@ -82,3 +86,20 @@ def test_reports_a_container_left_under_a_temporary_compose_name_in_a_real_docke
     metrics = scrape(dind_containers)
     leftovers = [line for line in metrics.splitlines() if line.startswith("container_leftover_name{")]
     assert leftovers == ['container_leftover_name{container="0123456789ab_web",stack="contract",service="web"} 1']
+
+
+def oom_lines(metrics):
+    return sorted(line for line in metrics.splitlines() if line.startswith("container_oom_killed{"))
+
+
+@pytest.mark.contract
+def test_reports_a_container_whose_child_process_was_oom_killed_in_a_real_docker(dind_containers):
+    deadline = time.monotonic() + 60
+    while in_dind(dind_containers, "inspect", "--format", "{{.State.OOMKilled}}", "oom-child") != "true\n":
+        assert time.monotonic() < deadline, "the kernel did not OOM-kill oom-child's child process"
+        time.sleep(1)
+    assert in_dind(dind_containers, "inspect", "--format", "{{.State.Running}}", "oom-child") == "true\n"
+    lines = oom_lines(scrape(dind_containers))
+    assert 'container_oom_killed{container="oom-child",stack="contract"} 1' in lines
+    assert 'container_oom_killed{container="plain",stack="contract"} 0' in lines
+    assert 'container_oom_killed{container="stopped-plain",stack="contract"} 0' in lines

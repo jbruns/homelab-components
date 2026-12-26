@@ -33,6 +33,7 @@ class FakeDocker:
     def __init__(self):
         self.containers = []
         self.healthchecks = {}  # container ID -> Config.Healthcheck.Test
+        self.oom_killed = set()  # container IDs whose State.OOMKilled is set
         self.failing = set()  # paths (without version) answering 500
         self.requests = []
         self.delay = 0.0  # seconds every request takes
@@ -48,10 +49,11 @@ class FakeDocker:
                 if path == "/containers/json?all=1":
                     return self._reply(200, fake.containers)
                 inspect = re.fullmatch(r"/containers/([^/]+)/json", path)
-                if inspect and inspect[1] in fake.healthchecks:
-                    test = fake.healthchecks[inspect[1]]
+                if inspect and any(c["Id"] == inspect[1] for c in fake.containers):
+                    test = fake.healthchecks.get(inspect[1])
                     config = {"Healthcheck": {"Test": test}} if test is not None else {}
-                    return self._reply(200, {"Id": inspect[1], "Config": config})
+                    state = {"OOMKilled": inspect[1] in fake.oom_killed}
+                    return self._reply(200, {"Id": inspect[1], "Config": config, "State": state})
                 self._reply(404, {"message": "no such container"})
 
             def _reply(self, status, payload):
@@ -128,6 +130,10 @@ def healthy_lines(metrics):
     return sorted(line for line in metrics.splitlines() if line.startswith("container_healthy{"))
 
 
+def oom_lines(metrics):
+    return sorted(line for line in metrics.splitlines() if line.startswith("container_oom_killed{"))
+
+
 def test_reports_running_containers_by_the_state_their_health_check_reports(docker, start_exporter):
     docker.containers = [
         container("a", "web", "Up 2 hours (healthy)", **{"com.docker.compose.project": "media", "tier": "critical"}),
@@ -141,10 +147,9 @@ def test_reports_running_containers_by_the_state_their_health_check_reports(dock
         'container_healthy{container="db",stack="media"} 0',
         'container_healthy{container="web",stack="media"} 1',
     ]
-    assert docker.inspected() == []
 
 
-def test_reports_stopped_containers_with_a_health_check_as_0_and_inspects_each_once(docker, start_exporter):
+def test_reports_stopped_containers_with_a_health_check_as_0(docker, start_exporter):
     docker.containers = [
         container("s1", "checked", "Exited (0) 1 hour ago", state="exited"),
         container("s2", "unchecked", "Exited (0) 1 hour ago", state="exited"),
@@ -152,29 +157,40 @@ def test_reports_stopped_containers_with_a_health_check_as_0_and_inspects_each_o
         container("s4", "created", "Created", state="created"),
     ]
     docker.healthchecks = {"s1": ["CMD", "true"], "s2": None, "s3": ["NONE"], "s4": ["CMD-SHELL", "true"]}
-    exporter = start_exporter({"DOCKER_HOST": docker.address})
-    exporter.metrics()
-    metrics = exporter.metrics()
+    metrics = start_exporter({"DOCKER_HOST": docker.address}).metrics()
     assert healthy_lines(metrics) == [
         'container_healthy{container="checked",stack=""} 0',
         'container_healthy{container="created",stack=""} 0',
     ]
-    assert sorted(re.sub(r"^/v[\d.]+", "", p) for p in docker.inspected()) == [
-        f"/containers/{cid}/json" for cid in ("s1", "s2", "s3", "s4")
+
+
+def test_reports_whether_each_container_was_oom_killed_since_it_last_started(docker, start_exporter):
+    docker.containers = [
+        container("a", "web", "Up 2 hours (healthy)", **{"com.docker.compose.project": "media"}),
+        container("b", "worker", "Up 1 hour", **{"com.docker.compose.project": "media"}),
+        container("c", "batch", "Exited (137) 1 hour ago", state="exited"),
+        container("d", "done", "Exited (0) 1 hour ago", state="exited"),
+    ]
+    docker.healthchecks = {"a": ["CMD", "true"]}
+    docker.oom_killed = {"b", "c"}
+    assert oom_lines(start_exporter({"DOCKER_HOST": docker.address}).metrics()) == [
+        'container_oom_killed{container="batch",stack=""} 1',
+        'container_oom_killed{container="done",stack=""} 0',
+        'container_oom_killed{container="web",stack="media"} 0',
+        'container_oom_killed{container="worker",stack="media"} 1',
     ]
 
 
-def test_reinspects_a_container_id_that_came_back_after_disappearing(docker, start_exporter):
-    stopped = container("s1", "checked", "Exited (0) 1 hour ago", state="exited")
-    docker.healthchecks = {"s1": ["CMD", "true"]}
-    exporter = start_exporter({"DOCKER_HOST": docker.address})
-    docker.containers = [stopped]
-    exporter.metrics()
-    docker.containers = []
-    exporter.metrics()
-    docker.containers = [stopped]
-    exporter.metrics()
-    assert len(docker.inspected()) == 2
+def test_labels_and_ignores_containers_on_container_oom_killed_as_on_container_healthy(docker, start_exporter):
+    docker.containers = [
+        container("a", "web", "Up 1 hour", **{"tier": "critical"}),
+        container("b", "job", "Up 1 minute", **{"tier": "info", "startup-order": "skip"}),
+    ]
+    docker.oom_killed = {"a", "b"}
+    env = {"DOCKER_HOST": docker.address, "CONTAINER_LABELS": "tier", "IGNORE_LABEL": "startup-order=skip"}
+    assert oom_lines(start_exporter(env).metrics()) == [
+        'container_oom_killed{container="web",stack="",tier="critical"} 1',
+    ]
 
 
 def test_reports_containers_left_under_a_temporary_compose_name(docker, start_exporter):
@@ -203,14 +219,21 @@ def test_reports_the_docker_api_down_when_it_answers_with_an_error(docker, start
     assert healthy_lines(metrics) == []
 
 
-def test_skips_a_container_it_cannot_inspect_and_reports_the_rest(docker, start_exporter):
+def test_skips_what_a_failed_inspect_hides_and_reports_the_rest(docker, start_exporter):
     docker.containers = [
         container("gone", "gone", "Exited (0) 1 hour ago", state="exited"),
         container("a", "web", "Up 2 hours (healthy)"),
+        container("b", "db", "Up 2 hours (healthy)"),
     ]
+    docker.healthchecks = {"gone": ["CMD", "true"]}
+    docker.failing |= {"/containers/gone/json", "/containers/a/json"}
     metrics = start_exporter({"DOCKER_HOST": docker.address}).metrics()
     assert "container_health_up 1\n" in metrics
-    assert healthy_lines(metrics) == ['container_healthy{container="web",stack=""} 1']
+    assert healthy_lines(metrics) == [
+        'container_healthy{container="db",stack=""} 1',
+        'container_healthy{container="web",stack=""} 1',
+    ]
+    assert oom_lines(metrics) == ['container_oom_killed{container="db",stack=""} 0']
 
 
 def test_escapes_label_values(docker, start_exporter):
@@ -233,6 +256,9 @@ def test_keeps_the_legacy_exposition_when_configured_like_its_consumer(docker, s
         "# HELP container_leftover_name 1 for a container still named <id>_<name> by an interrupted Compose recreate.\n"
         "# TYPE container_leftover_name gauge\n"
         'container_leftover_name{container="0123456789ab_sonarr",stack="media",service="sonarr"} 1\n'
+        "# HELP container_oom_killed 1 if the kernel OOM-killed a process in the container since it last started.\n"
+        "# TYPE container_oom_killed gauge\n"
+        'container_oom_killed{container="0123456789ab_sonarr",stack="media",tier="info"} 0\n'
     )
 
 
