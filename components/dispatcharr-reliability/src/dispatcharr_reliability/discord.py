@@ -5,6 +5,8 @@ import urllib.request
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
 
+from dispatcharr_reliability.events import SPEED_BAND_NAMES as SPEED_BANDS
+
 DESCRIPTION_MAX = 4096
 MESSAGE_MAX = 6000
 EMBEDS_MAX = 10
@@ -40,27 +42,52 @@ def _week_title(week):
     return f"{start.day} {start:%b}–{end.day} {end:%b %Y}"
 
 
+def _day(iso):
+    return f"{date.fromisoformat(iso):%-d %b}"
+
+
 def _headline(data):
     d = data["dispatcharr"]
     memory = f", peak memory {_pct(d['peak_memory'])}" if d.get("peak_memory") is not None else ""
-    return (
+    text = (
         f"Data covers {data['coverage'] * 100:.1f}% of the week. "
         f"Dispatcharr {data['dispatcharr']['availability'] * 100:.1f}% available, "
         f"{_plural(d['restarts'], 'restart')}{memory}."
     )
+    if len(d.get("versions") or []) > 1:
+        text += f" Dispatcharr changed version this week: {' → '.join(d['versions'])}."
+    if data.get("norm_break"):
+        b = data["norm_break"]
+        text += (
+            f"\nNo Norms until the report of {_day(b['norms_from'])}: figures are measured differently from "
+            f"{_day(b['date'])} "
+            f"({b['reason']})."
+        )
+    return text
 
 
-def _provider_line(p):
-    base = f" (4-week {_pct(p['baseline_healthy_share'])})" if p.get("baseline_healthy_share") is not None else ""
+def _versus(norm, text, no_norm):
+    """ " (Norm …)" for a figure, " (no Norm)" within four weeks of a Measurement Break, or nothing without one."""
+    if no_norm:
+        return " (no Norm)"
+    return f" (Norm {text(norm)})" if norm is not None else ""
+
+
+def _provider_line(p, no_norm=False):
+    base = _versus(p.get("norm_healthy_share"), _pct, no_norm)
     rate = f", {p['unhealthy_per_hour']:.1f} unhealthy min per hour" if p.get("unhealthy_per_hour") is not None else ""
     head = f"**{p['name']}**: {p['watched_minutes'] / 60:.1f} h watched, {_pct(p['healthy_share'])} healthy{base}{rate}"
-    now_rates, past_rates = p.get("per_hour"), p.get("baseline_per_hour")
+    now_rates, past_rates = p.get("per_hour"), p.get("norm_per_hour")
 
-    def vs(key):
-        """This week's rate per watched hour against the 4 weeks before, when both exist and say something."""
-        if p["low_viewing"] or not (now_rates and past_rates) or not (now_rates[key] or past_rates[key]):
+    def rate_norm(key):
+        return past_rates[key] if past_rates and not no_norm else 0
+
+    def vs(key, unit="/h", places=1):
+        """This week's rate per watched hour against its Norm, when there is something to say."""
+        if p["low_viewing"] or not now_rates or not (now_rates[key] or rate_norm(key)):
             return ""
-        return f", {now_rates[key]:.1f}/h (4-week {past_rates[key]:.1f}/h)"
+        rate = lambda value: f"{value:.{places}f}{unit}"  # noqa: E731
+        return f", {rate(now_rates[key])}" + _versus(past_rates[key] if past_rates else None, rate, no_norm)
 
     parts = [
         f"buffering {p['buffering_minutes']} min" + vs("buffering_minutes"),
@@ -68,6 +95,22 @@ def _provider_line(p):
         _plural(p["failovers_away"], "failover") + " away" + vs("failovers_away"),
         _plural(p["connect_failures"], "connect failure") + vs("connect_failures"),
     ]
+    # The newer figures show when there is something this week or in their Norm.
+    if p.get("repeat_buffering") or rate_norm("repeat_buffering"):
+        parts.append(f"repeat buffering {p['repeat_buffering']}" + vs("repeat_buffering"))
+    trips = p.get("speed_at_trip") or {}
+    norm_stalled = None if no_norm else p.get("norm_stalled_share")
+    if any(trips.values()) or norm_stalled is not None:
+        bands = ", ".join(f"{trips[band]} {band}" for band in SPEED_BANDS if trips.get(band)) or "none"
+        share = f", stalled {_pct(p.get('stalled_share'))}" + _versus(p.get("norm_stalled_share"), _pct, no_norm)
+        parts.append(
+            f"at trip {bands}" + (share if p.get("stalled_share") is not None or norm_stalled is not None else "")
+        )
+    if p.get("failover_buffering_seconds") or rate_norm("failover_buffering_seconds"):
+        parts.append(
+            f"{p['failover_buffering_seconds']} s buffering before failover"
+            + vs("failover_buffering_seconds", " s/h", places=0)
+        )
     if p.get("peak_connection_usage") is not None:
         parts.append(f"peak {_pct(p['peak_connection_usage'])} of connections")
     if p["minutes_at_limit"]:
@@ -103,7 +146,7 @@ def _event_line(e):
     return f"**{e['title']}**, {start:%a %-d %b %H:%M}–{end:%H:%M}: " + ", ".join(parts) + f"\non {channels}"
 
 
-def _guide_line(g):
+def _guide_line(g, no_norm=False):
     parts = [g["status"] or "unknown"]
     if g["error_minutes"]:
         parts.append(f"{g['error_minutes'] / 60:.0f} h in error")
@@ -112,9 +155,7 @@ def _guide_line(g):
     parts.append(f"guide data for {g['covered']} of {g['channels']} Channels")
     if g.get("reach_hours") is not None:
         norm = g.get("reach_norm_hours")
-        parts.append(
-            f"reach {g['reach_hours']:.0f} h at its lowest" + (f" (Norm {norm:.0f} h)" if norm is not None else "")
-        )
+        parts.append(f"reach {g['reach_hours']:.0f} h at its lowest" + _versus(norm, lambda h: f"{h:.0f} h", no_norm))
     return f"**{g['name']}**: " + ", ".join(parts)
 
 
@@ -165,9 +206,13 @@ def render(data, grafana_url="", tz_name="UTC"):
     )
     head.update(description=lead + _headline(data), color=COLOR_WARN if data["partial"] else COLOR_INFO)
     embeds = [head]
+    no_norm = bool(data.get("norm_break"))
     if data["providers"]:
         embeds.append(
-            {"title": "Providers", "description": _fit([_provider_line(p) for p in data["providers"]], "Providers")}
+            {
+                "title": "Providers",
+                "description": _fit([_provider_line(p, no_norm) for p in data["providers"]], "Providers"),
+            }
         )
     if data["events"]:
         lines = [_event_line(e) for e in data["events"][:EVENTS_MAX]]
@@ -179,7 +224,7 @@ def render(data, grafana_url="", tz_name="UTC"):
         embeds.append(
             {
                 "title": "Guide Sources",
-                "description": _fit([_guide_line(g) for g in data["guide_sources"]], "Guide Sources"),
+                "description": _fit([_guide_line(g, no_norm) for g in data["guide_sources"]], "Guide Sources"),
             }
         )
     work = [f"{i}. {item['text']}" for i, item in enumerate(data["worklist"]["items"], 1)]

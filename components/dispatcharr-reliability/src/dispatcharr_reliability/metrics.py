@@ -29,6 +29,10 @@ HELP = {
     "guide_source_channels": ("gauge", "Channels whose guide data comes from the Guide Source."),
     "events_total": ("counter", "Events Dispatcharr pushed, by type, blamed Provider, Channel and reason."),
     "events_dropped_total": ("counter", "Pushed events that were not counted, by reason."),
+    "failover_buffering_seconds_total": (
+        "counter",
+        "Seconds spent buffering before a buffering_timeout failover, by the Provider switched away from.",
+    ),
     "last_report_timestamp_seconds": ("gauge", "When the last Reliability Report was sent successfully."),
     "last_report_success": ("gauge", "1 if the last attempt to send the Reliability Report succeeded."),
     "process_resident_memory_bytes": ("gauge", "Resident memory size in bytes."),
@@ -133,6 +137,8 @@ def render(state, status_path=PROC_STATUS):
         tail.add("events_total", count, **dict(labels))
     for reason, count in sorted(state.events.dropped().items()):
         tail.add("events_dropped_total", count, reason=reason)
+    for labels, seconds in sorted(state.events.failover_buffering_seconds().items()):
+        tail.add("failover_buffering_seconds_total", round(seconds, 3), **dict(labels))
     if state.last_report is not None:
         tail.add("last_report_timestamp_seconds", float(state.last_report))
     if state.last_report_success is not None:

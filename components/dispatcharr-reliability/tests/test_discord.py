@@ -136,16 +136,14 @@ def test_sections_appear_in_order_with_headline_figures(fake_prometheus, week, c
     assert "Dispatcharr 99.9% available, 1 restart, peak memory 82%" in text
 
 
-def test_provider_lines_carry_the_scorecard_against_its_baseline_and_mark_too_little_viewing(
-    fake_prometheus, week, capsys
-):
+def test_provider_lines_carry_the_scorecard_against_its_norm_and_mark_too_little_viewing(fake_prometheus, week, capsys):
     text = all_text(messages(fake_prometheus(week).url, capsys))
     # prov-a with the PPV Event: 3 watched hours, 152 of 180 minutes healthy (84%), 28 unhealthy: 9.3 per hour.
-    assert "**prov-a**: 3.0 h watched, 84% healthy (4-week 95%), 9.3 unhealthy min per hour" in text
-    assert "buffering 18 min, 6.0/h (4-week 6.0/h)" in text
-    assert "slow 10 min, 3.3/h (4-week 3.0/h)" in text
-    assert "2 failovers away, 0.7/h (4-week 0.0/h)" in text
-    assert "1 connect failure, 0.3/h (4-week 0.0/h)" in text
+    assert "**prov-a**: 3.0 h watched, 84% healthy (Norm 95%), 9.3 unhealthy min per hour" in text
+    assert "buffering 18 min, 6.0/h (Norm 6.0/h)" in text
+    assert "slow 10 min, 3.3/h (Norm 3.0/h)" in text
+    assert "2 failovers away, 0.7/h (Norm 0.0/h)" in text
+    assert "1 connect failure, 0.3/h (Norm 0.0/h)" in text
     assert "3 min at the connection limit" in text and "90 streams (-10)" in text and "expires in 10 days" in text
     assert "**prov-b**: 1.0 h watched, 100% healthy" in text and "too little viewing to judge" in text
     # Rates are left out where there is too little viewing to judge them.
@@ -268,3 +266,63 @@ def test_send_posts_every_message_to_the_webhook_and_fails_when_discord_refuses(
     refusing = http_server(lambda *a: (500, b""))
     url_file.write_text(refusing.url + "/api/webhooks/1/token")
     assert main(["report", "--send", "--week-ending", "2026-11-30"], environ) == 1
+
+
+def buffering(rd, speed, repeat, steps):
+    labels = event_labels("channel_buffering", "") | {"speed": speed, "repeat": repeat}
+    return (labels, rd.increments(steps))
+
+
+def test_provider_lines_show_repeat_buffering_speed_at_trip_and_buffering_before_failover(
+    fake_prometheus, week, rd, capsys
+):
+    game, base = rd.at(1, 20), rd.START - 7 * 24 * 3600
+    week[EVENTS] += [
+        buffering(rd, "stalled", "0", [(game + 5 * 60, 1)]),
+        buffering(rd, "slow", "1", [(game + 9 * 60, 2)]),
+        buffering(rd, "marginal", "0", [(game + 30 * 60, 1)]),
+        buffering(rd, "stalled", "0", [(base, 1)]),
+        buffering(rd, "marginal", "0", [(base + 600, 9)]),
+    ]
+    week["dispatcharr:failover_buffering_seconds:increase1m"] = [
+        ({"provider": "prov-a", "channel_uuid": "u1", "channel_name": "Sports One"}, {game + 46 * 60: 42.0})
+    ]
+    text = all_text(messages(fake_prometheus(week).url, capsys))
+    assert "repeat buffering 2, 0.7/h (Norm 0.0/h)" in text
+    assert "at trip 1 stalled, 2 slow, 1 marginal, stalled 25% (Norm 10%)" in text
+    assert "42 s buffering before failover, 14 s/h (Norm 0 s/h)" in text
+
+
+def test_within_four_weeks_of_a_measurement_break_the_headline_says_why_and_comparisons_say_no_norm(
+    fake_prometheus, week, capsys
+):
+    sent = messages(fake_prometheus(week).url, capsys, MEASUREMENT_BREAKS="2026-11-09=Dispatcharr 0.35 stream analysis")
+    text = all_text(sent)
+    assert (
+        "No Norms until the report of 14 Dec: figures are measured differently from 9 Nov "
+        "(Dispatcharr 0.35 stream analysis)." in text
+    )
+    assert "84% healthy (no Norm)" in text
+    assert "buffering 18 min, 6.0/h (no Norm)" in text
+    assert "Norm 95%" not in text and "(Norm " not in text
+
+
+def test_a_week_in_which_dispatcharrs_version_changed_says_so_in_the_headline(fake_prometheus, week, rd, capsys):
+    week["dispatcharr_info"] = [
+        ({"version": "0.34.1"}, {t: 1 for t in range(rd.START, rd.at(3, 0), 3600)}),
+        ({"version": "0.35.1"}, {t: 1 for t in range(rd.at(3, 0), rd.END + 1, 3600)}),
+    ]
+    text = all_text(messages(fake_prometheus(week).url, capsys))
+    assert "Dispatcharr changed version this week: 0.34.1 → 0.35.1." in text
+
+
+def test_a_new_figure_at_zero_this_week_still_shows_against_a_norm_above_zero(fake_prometheus, week, rd, capsys):
+    base = rd.START - 7 * 24 * 3600
+    week[EVENTS] += [buffering(rd, "stalled", "1", [(base, 3)]), buffering(rd, "slow", "0", [(base + 600, 3)])]
+    week["dispatcharr:failover_buffering_seconds:increase1m"] = [
+        ({"provider": "prov-a", "channel_uuid": "u1", "channel_name": "Sports One"}, {base + 1200: 60.0})
+    ]
+    text = all_text(messages(fake_prometheus(week).url, capsys))
+    assert "repeat buffering 0, 0.0/h (Norm 0.3/h)" in text
+    assert "at trip none, stalled n/a (Norm 50%)" in text
+    assert "0 s buffering before failover, 0 s/h (Norm 6 s/h)" in text
