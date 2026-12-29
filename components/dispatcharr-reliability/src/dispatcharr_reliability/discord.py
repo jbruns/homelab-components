@@ -20,6 +20,7 @@ MORE = {  # (one, several)
     "unsourced": ("Unsourced Channel", "Unsourced Channels"),
     "no_guide": ("Channel without guide data", "Channels without guide data"),
     "guide_error": ("Guide Source in error", "Guide Sources in error"),
+    "guide_reach": ("Guide Source publishing less far ahead", "Guide Sources publishing less far ahead"),
 }
 PARTIAL = " (partial data)"
 
@@ -109,6 +110,11 @@ def _guide_line(g):
     if g.get("max_staleness_hours") is not None:
         parts.append(f"up to {g['max_staleness_hours']:.0f} h stale")
     parts.append(f"guide data for {g['covered']} of {g['channels']} Channels")
+    if g.get("reach_hours") is not None:
+        norm = g.get("reach_norm_hours")
+        parts.append(
+            f"reach {g['reach_hours']:.0f} h at its lowest" + (f" (Norm {norm:.0f} h)" if norm is not None else "")
+        )
     return f"**{g['name']}**: " + ", ".join(parts)
 
 

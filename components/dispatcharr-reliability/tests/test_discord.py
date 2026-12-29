@@ -104,8 +104,8 @@ def week(rd):
         P + "channel_providers": [({"channel_uuid": u}, {seen: 2}) for u in ("u1", "u2")],
         P + "channel_other_sources": [({"channel_uuid": u}, {seen: 0}) for u in ("u1", "u2")],
         P + "channel_guide_assigned": [({"channel_uuid": u}, {seen: 1}) for u in ("u1", "u2")],
-        P + "channel_guide_programs": [
-            ({"channel_uuid": "u1", "guide_source": "prov-a"}, {seen: 12}),
+        P + "channel_guide_reach_hours": [
+            ({"channel_uuid": "u1", "guide_source": "prov-a"}, {seen: 96}),
             ({"channel_uuid": "u2", "guide_source": "free"}, {seen: 0}),
         ],
         # Guide Source "free" was in error for the last 30 hours of the week, its last update 72 hours before the end.
@@ -155,8 +155,17 @@ def test_provider_lines_carry_the_scorecard_against_its_baseline_and_mark_too_li
 def test_event_guide_and_worklist_lines(fake_prometheus, week, capsys):
     text = all_text(messages(fake_prometheus(week).url, capsys))
     assert "**PPV 01: Big Fight**, Thu 26 Nov 20:00–21:00: 60 min, 80% healthy, 12 min buffering, prov-a" in text
-    assert "**free**: error, 30 h in error, up to 72 h stale, guide data for 0 of 1 Channels" in text
+    assert "**free**: error, 30 h in error, up to 72 h stale, guide data for 0 of 1 Channels\n" in text
     assert "1. Renew prov-a: it expires in 10 days." in text
+
+
+def test_a_guide_sources_typical_reach_shows_its_lowest_against_its_norm(fake_prometheus, week, rd, capsys):
+    points = {t: 96.0 for t in range(rd.START - 4 * 7 * 86400 + 300, rd.END + 1, 300)}
+    points.update({t: 30.0 for t in range(rd.at(3, 0), rd.at(4, 0), 300)})
+    week["guide_source:dispatcharr_guide_reach_hours:median"] = [({"guide_source": "prov-a"}, points)]
+    text = all_text(messages(fake_prometheus(week).url, capsys, WORKLIST_MAX="10"))
+    assert "guide data for 1 of 1 Channels, reach 30 h at its lowest (Norm 96 h)" in text
+    assert "Check Guide Source prov-a: its guide reached only 30 h ahead this week, against a Norm of 96 h." in text
 
 
 def test_items_past_the_worklist_limit_are_counted_by_kind(fake_prometheus, week, capsys):

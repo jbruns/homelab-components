@@ -48,7 +48,7 @@ def quiet(rd):
         P + "channel_providers": [({"channel_uuid": "u1"}, {seen: 2})],
         P + "channel_other_sources": [({"channel_uuid": "u1"}, {seen: 0})],
         P + "channel_guide_assigned": [({"channel_uuid": "u1"}, {seen: 1})],
-        P + "channel_guide_programs": [({"channel_uuid": "u1", "guide_source": "prov-a"}, {seen: 12})],
+        P + "channel_guide_reach_hours": [({"channel_uuid": "u1", "guide_source": "prov-a"}, {seen: 96})],
         "guide_source:dispatcharr_refresh_error:bool": [
             ({"guide_source": "prov-a", "status": "error"}, rd.run(rd.START + rd.MIN, rd.WEEK, 0))
         ],
@@ -84,7 +84,7 @@ def test_guide_section_reports_status_error_time_staleness_and_coverage(fake_pro
     )
     quiet[P + "channel_info"].append((info("u2", "Two"), {seen: 1}))
     quiet[P + "channel_guide_assigned"].append(({"channel_uuid": "u2"}, {seen: 1}))
-    quiet[P + "channel_guide_programs"].append(({"channel_uuid": "u2", "guide_source": "free"}, {seen: 0}))
+    quiet[P + "channel_guide_reach_hours"].append(({"channel_uuid": "u2", "guide_source": "free"}, {seen: 0}))
     data = report(fake_prometheus(quiet).url, capsys)
     guides = {g["name"]: g for g in data["guide_sources"]}
     assert guides["free"]["status"] == "error"
@@ -96,6 +96,53 @@ def test_guide_section_reports_status_error_time_staleness_and_coverage(fake_pro
     # A Provider's scorecard points to its own Guide Source, by name.
     assert data["providers"][0]["guide"] == {"status": "success", "error_minutes": 0, "coverage": 1.0}
     assert data["quiet"] is False
+
+
+REACH = "guide_source:dispatcharr_guide_reach_hours:median"
+
+
+def reach(rd, week, before=96.0):
+    """The typical-reach rule every 5 minutes: `before` over the 4 weeks before, then `week` ({ts: value} overrides)."""
+    span = 4 * 7 * 86400
+    points = rd.run(rd.START - span + 300, 5 * rd.WEEK, before, step=300)
+    points.update({t: 96.0 for t in points if t > rd.START})
+    points.update(week)
+    return points
+
+
+def test_guide_section_shows_each_sources_lowest_typical_reach_against_its_norm(fake_prometheus, quiet, rd, capsys):
+    quiet[REACH] = [({"guide_source": "prov-a"}, reach(rd, rd.run(rd.at(3, 0), 24 * 60, 30.0, step=300), before=90))]
+    data = report(fake_prometheus(quiet).url, capsys)
+    guides = {g["name"]: g for g in data["guide_sources"]}
+    assert guides["prov-a"]["reach_hours"] == 30
+    assert guides["prov-a"]["reach_norm_hours"] == 90
+
+
+def test_a_source_publishing_a_day_or_more_less_far_ahead_than_its_norm_goes_on_the_worklist(
+    fake_prometheus, quiet, rd, capsys
+):
+    quiet[REACH] = [
+        ({"guide_source": "prov-a"}, reach(rd, rd.run(rd.at(3, 0), 6 * 60, 72.0, step=300))),
+        ({"guide_source": "free"}, reach(rd, rd.run(rd.at(3, 0), 6 * 60, 73.0, step=300))),
+    ]
+    quiet[P + "channel_guide_reach_hours"].append(({"channel_uuid": "u2", "guide_source": "free"}, {rd.END - 60: 96}))
+    data = report(fake_prometheus(quiet).url, capsys)
+    assert ("guide_reach", "prov-a") in items(data)
+    assert ("guide_reach", "free") not in items(data)  # 23 h below its Norm: not yet a day
+    item = next(i for i in data["worklist"]["items"] if i["rule"] == "guide_reach")
+    assert item["impact"] == 180  # the minutes watched on its Channels
+    assert (
+        item["text"]
+        == "Check Guide Source prov-a: its guide reached only 72 h ahead this week, against a Norm of 96 h."
+    )
+    assert data["quiet"] is False
+
+
+def test_a_source_without_a_typical_reach_has_none_and_no_worklist_action(fake_prometheus, quiet, capsys):
+    data = report(fake_prometheus(quiet).url, capsys)
+    guide = data["guide_sources"][0]
+    assert (guide["reach_hours"], guide["reach_norm_hours"]) == (None, None)
+    assert data["quiet"] is True
 
 
 def items(data):

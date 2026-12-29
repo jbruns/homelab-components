@@ -3,6 +3,7 @@ import json
 import re
 import threading
 import urllib.parse
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 import pytest
@@ -61,8 +62,9 @@ def http_server():
 def fake_dispatcharr(http_server):
     """fake_dispatcharr(data, api_key) -> server serving `data` ({path: json}) to requests with that X-API-Key.
 
-    A key with a query string (`/api/epg/grid/?days=3`) matches only that exact request; other paths are matched
-    without their query string, except `/api/channels/streams/`, which is paged by `page`.
+    A key with a query string matches only that exact request; other paths are matched without their query string,
+    except `/api/channels/streams/`, which is paged by `page`, and `/api/epg/grid/?start=…&end=…`, which answers the
+    programs overlapping that window, as Dispatcharr 0.35.1 does (`end_time > start` and `start_time < end`).
     """
 
     def start(data, api_key="key", page_size=2):
@@ -70,8 +72,18 @@ def fake_dispatcharr(http_server):
             if headers.get("X-API-Key") != api_key:
                 return 401, {"detail": "Invalid API key"}
             parsed = urllib.parse.urlsplit(path)
+            query = urllib.parse.parse_qs(parsed.query)
+            if parsed.path == "/api/epg/grid/" and path not in data and "start" in query and "end" in query:
+                lo, hi = (datetime.fromisoformat(query[k][0].replace("Z", "+00:00")) for k in ("start", "end"))
+                return 200, {
+                    "data": [
+                        p
+                        for p in data[parsed.path]["data"]
+                        if datetime.fromisoformat(p["end_time"].replace("Z", "+00:00")) > lo
+                        and datetime.fromisoformat(p["start_time"].replace("Z", "+00:00")) < hi
+                    ]
+                }
             if parsed.path == "/api/channels/streams/":
-                query = urllib.parse.parse_qs(parsed.query)
                 page = int(query.get("page", ["1"])[0])
                 rows = data[parsed.path]
                 chunk = rows[(page - 1) * page_size : page * page_size]
@@ -122,6 +134,12 @@ class Samples:
 
 
 @pytest.fixture
+def samples():
+    """samples(text) -> Samples of a /metrics body."""
+    return Samples
+
+
+@pytest.fixture
 def scrape():
     """scrape(url) -> Samples of GET url."""
     import urllib.request
@@ -133,7 +151,9 @@ def scrape():
     return get
 
 
-_FUNC = re.compile(r"^(sum_over_time|max_over_time|last_over_time)\((.+)\[(\d+)s(?::(\d+)s)?\]\)$")
+_FUNC = re.compile(
+    r"^(sum_over_time|max_over_time|min_over_time|avg_over_time|last_over_time)\((.+)\[(\d+)s(?::(\d+)s)?\]\)$"
+)
 
 
 @pytest.fixture
@@ -142,7 +162,8 @@ def fake_prometheus(http_server):
 
     `data` maps a series selector, exactly as the component writes it, to [(labels, {unix_ts: value})]. It evaluates
     the only query shapes the component sends: a bare selector, `sum_over_time(sel[Rs:Ss])`,
-    `max_over_time(sel[Rs:Ss])` and `last_over_time(sel[Rs])` as instant queries, and a bare selector as a range
+    `max_over_time`, `min_over_time` and `avg_over_time` of the same shape, and `last_over_time(sel[Rs])` as instant
+    queries, and a bare selector as a range
     query. Samples sit on exact timestamps; a subquery or range point reads the sample at exactly its timestamp.
     """
 
@@ -188,6 +209,10 @@ def fake_prometheus(http_server):
                 value = sum(points[t] for t in inside)
             elif func == "max_over_time":
                 value = max(points[t] for t in inside)
+            elif func == "min_over_time":
+                value = min(points[t] for t in inside)
+            elif func == "avg_over_time":
+                value = sum(points[t] for t in inside) / len(inside)
             else:
                 value = points[max(inside)]
             rows.append((labels, at, value))
