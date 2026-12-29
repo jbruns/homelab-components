@@ -16,7 +16,9 @@ weekly Reliability Report posted to Discord. One process does three jobs:
 
 A **Provider** is an M3U account that supplies live TV under a subscription. A **Source** is one stream on a Channel,
 and a Channel plays its Sources in rank order. A Channel's **Guide Reach** is how far ahead of now its guide data
-extends. A figure's **Norm** is its usual value over the four weeks before the reported one.
+extends. A figure's **Norm** is its usual value over the four weeks before the reported one. A **Measurement Break**
+is a date from which a figure is measured differently, so periods on either side of it cannot be compared. An
+upgrade is not one unless it changes what a figure means.
 
 ## Why
 
@@ -63,6 +65,8 @@ connection errors by Provider) or scheduled reliability reports.
 | `EXPIRY_WARN_DAYS` | `14` | A Provider expiring within this many days goes on the worklist. |
 | `GUIDE_ERROR_HOURS` | `24` | A Guide Source in error longer than this in the week goes on the worklist. |
 | `WORKLIST_MAX` | `5` | Most actions listed. The rest are counted by kind. |
+| `BUFFERING_REPEAT_MINUTES` | `10` | A buffering event less than this long after the last one on the same Source counts as repeat buffering. |
+| `MEASUREMENT_BREAKS` | (empty) | Measurement Breaks, `;`-separated, each `YYYY-MM-DD=reason` (`2026-12-28=Dispatcharr 0.35 stream analysis`). A Norm uses only the weeks after the latest one; a malformed entry stops the process. |
 
 ## Metrics
 
@@ -84,7 +88,8 @@ connection errors by Provider) or scheduled reliability reports.
 | `dispatcharr_reliability_guide_source_status{guide_source,status}` | 1 for the Guide Source's current status. |
 | `dispatcharr_reliability_guide_source_updated_timestamp_seconds{guide_source}` | When it last changed state. |
 | `dispatcharr_reliability_guide_source_channels{guide_source}` | Channels whose guide data comes from it. |
-| `dispatcharr_reliability_events_total{event,provider,guide_source,channel_uuid,channel_name,reason}` | Pushed events, counted against the party they blame (below). |
+| `dispatcharr_reliability_events_total{event,provider,guide_source,channel_uuid,channel_name,reason,speed,repeat}` | Pushed events, counted against the party they blame (below). |
+| `dispatcharr_reliability_failover_buffering_seconds_total{provider,channel_uuid,channel_name}` | Seconds spent buffering before each `buffering_timeout` failover (its `duration`), against the Provider switched away from. |
 | `dispatcharr_reliability_events_dropped_total{reason}` | Deliveries not counted: `unauthorized`, `unknown_event`, `malformed`. |
 | `dispatcharr_reliability_last_report_timestamp_seconds` | When the last report was sent. |
 | `dispatcharr_reliability_last_report_success` | 1 if the last attempt succeeded. |
@@ -97,6 +102,17 @@ Each event counts against the party it blames:
 - `m3u_*`: its account. `epg_*`: its Guide Source.
 
 `reason` is the event's `error_type` or `reason`. Stream URLs carry Provider credentials and are never read or logged.
+
+`channel_buffering` events also carry, from Dispatcharr 0.35:
+- `speed`: its band at the trip, from the event's `speed` (media time over wall time for the trailing 120 s).
+  `stalled` is under 0.5, `slow` is 0.5 to under 0.9, `marginal` is 0.9 and above, and `unknown` means the field
+  was absent.
+- `repeat`: `1` when the event's `since_last_buffering` (seconds since the last buffering event on the same Source)
+  is under `BUFFERING_REPEAT_MINUTES`, else `0`.
+
+Events in the 0.34 shape count as `unknown` and `0`. The event's `empty_for` is how long the buffer had been empty
+when it fired (about a second), not how long buffering lasted, so it is not read. Dispatcharr has no "buffering
+ended" event.
 
 ## Events from Dispatcharr Connect
 
@@ -124,7 +140,7 @@ that sums the same rules shows the same figures.
 |---|---|
 | `channel:dispatcharr_watched:bool` | The Channel is live with at least one viewer. |
 | `channel:dispatcharr_buffering:bool` | Watched and in the `buffering` state. |
-| `channel:dispatcharr_slow:bool` | Watched and ffmpeg below 0.95x real time. |
+| `channel:dispatcharr_slow:bool` | Watched and below 0.95x real time: from Dispatcharr 0.35, media time received over wall time for the trailing 120 s, for every stream profile. |
 | `channel:dispatcharr_healthy:bool` | Watched, not buffering and not slow. |
 | `channel:dispatcharr_on_backup:bool` | Watched and playing a Source other than its first (`stream_index > 0`). |
 | `channel:dispatcharr_healthy_on_backup:bool` | Healthy and on a backup. |
@@ -136,6 +152,7 @@ that sums the same rules shows the same figures.
 | `dispatcharr:memory_usage:ratio` | Dispatcharr's memory working set over its limit. |
 | `dispatcharr:start_time:seconds` | Dispatcharr's container start time. A change is a restart. |
 | `dispatcharr:events:increase1m` | Each `dispatcharr_reliability_events_total` series' increase in the minute, counting a reset or a new series from zero. Absent in minutes without events. |
+| `dispatcharr:failover_buffering_seconds:increase1m` | The same for `dispatcharr_reliability_failover_buffering_seconds_total`. |
 | `provider:dispatcharr_refresh_error:bool{provider}` | 1 while the Provider's M3U refresh is in error. |
 | `provider:dispatcharr_streams:count{provider}` | Streams the Provider lists. |
 | `provider:dispatcharr_expiry_timestamp_seconds:min{provider}` | The Provider's earliest subscription expiry. |
@@ -149,10 +166,19 @@ Sections, in order:
 1. **Headline:** data coverage; Dispatcharr's Availability, restarts and peak memory. Below `COVERAGE_PARTIAL` the
    headline warns and every section's title says "partial data". Below `COVERAGE_EMPTY` the whole report is one
    "No reliability data" line.
+   - A week in which Dispatcharr's version changed (the exporter plugin's `dispatcharr_info{version}`) is noted,
+     so an undeclared Measurement Break is at least visible. The note changes no comparison.
+   - Until the four weeks before the reported week all follow the latest Measurement Break, the headline gives
+     its date and reason, and the date of the first report with Norms again. Every comparison then reads "no
+     Norm".
 2. **Providers:** one line per Provider, ranked worst first by unhealthy minutes per watched hour. Each line shows:
-   - watched hours and healthy share, with the 4-week baseline
-   - buffering and slow minutes, failovers away and connect failures, each also per watched hour against the
-     same rate over the 4 weeks before
+   - watched hours and healthy share, with its Norm
+   - buffering and slow minutes, failovers away and connect failures, each also per watched hour against its Norm
+   - the figures below show when this week or its Norm has any:
+   - repeat buffering, per watched hour against its Norm
+   - buffering events by speed band at the trip, with the share stalled (among those with a known speed) against
+     its Norm
+   - seconds spent buffering before failovers, per watched hour against its Norm
    - peak connection use and minutes at the limit
    - refresh-error minutes, and the stream count with its change over the week
    - expiry, and its Guide Source (the one with the Provider's name)
@@ -223,7 +249,7 @@ healthcheck:
 |---|---|---|
 | Dispatcharr | [`upstreams.yaml`](upstreams.yaml) | Every endpoint below answers a standard-level API key, with the fields used. System Events are admin-only. A webhook integration with a header can subscribe to each counted event. |
 
-The component reads these endpoints, all at standard level, as verified against Dispatcharr 0.34.1:
+The component reads these endpoints, all at standard level, as verified against Dispatcharr 0.35.1:
 - `/api/channels/channels/`: `uuid`, `streams`, `auto_created`, `effective_*`
 - `/api/channels/groups/`
 - `/api/channels/streams/?page_size=1000&page=N`: `id`, `m3u_account`
@@ -232,6 +258,11 @@ The component reads these endpoints, all at standard level, as verified against 
 - `/api/epg/epgdata/`: `epg_source`, `tvg_id`
 - `/api/epg/grid/?start=…&end=…`: the programs overlapping that window, keyed by `tvg_id`, with `id`, `end_time` and
   `is_live`; synthetic ones have an `id` starting `dummy-`
+
+The event fields used are read from 0.35.1's source, since a Contract Test cannot make a stream buffer:
+- `channel_buffering`: `speed`, `since_last_buffering` and `provider_name`. Connect adds `provider_name` from the
+  event's stream and leaves out empty fields.
+- `channel_failover`: `reason`, `duration` and `previous_provider_name`.
 
 Dispatcharr deletes an auto-created Channel once its Provider drops the Source. Prometheus keeps the Channel's series
 from while it existed, which is how the report still names it.

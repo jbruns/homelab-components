@@ -31,7 +31,7 @@ def week(rd):
     game = rd.at(1, 20)
     base = rd.START - 7 * 24 * 3600  # inside the 4 weeks before the reported week
     return {
-        # prov-a carried 120 minutes, 104 of them healthy, 6 buffering and 10 slow; its 4-week baseline was 95%.
+        # prov-a carried 120 minutes, 104 of them healthy, 6 buffering and 10 slow; its Norm was 95%.
         W: [(a, {**rd.run(base, 600, step=300), **rd.run(game, 120)}), (b, rd.run(rd.at(2, 19), 60))],
         H: [(a, {**rd.run(base, 570, step=300), **rd.run(game, 104)}), (b, rd.run(rd.at(2, 19), 60))],
         # In the 4 weeks before, prov-a buffered 60 and ran slow 30 of its 600 watched minutes.
@@ -120,7 +120,7 @@ def test_scorecard_reports_each_providers_watched_healthy_buffering_and_slow_min
     assert (a["watched_minutes"], a["healthy_minutes"], a["buffering_minutes"], a["slow_minutes"]) == (120, 104, 6, 10)
     assert a["healthy_share"] == pytest.approx(104 / 120, abs=1e-4)
     assert a["unhealthy_per_hour"] == pytest.approx(16 / 2, abs=1e-4)
-    assert a["baseline_healthy_share"] == pytest.approx(0.95, abs=1e-4)
+    assert a["norm_healthy_share"] == pytest.approx(0.95, abs=1e-4)
     assert providers["prov-b"]["healthy_share"] == 1
 
 
@@ -156,16 +156,137 @@ def test_prometheus_is_read_with_basic_auth_when_a_user_and_password_file_are_se
     assert by_name(data["providers"])["prov-a"]["watched_minutes"] == 120
 
 
-def test_scorecard_compares_each_rate_per_watched_hour_with_the_4_week_baseline(fake_prometheus, week, capsys):
+def test_scorecard_compares_each_rate_per_watched_hour_with_its_norm(fake_prometheus, week, capsys):
     providers = by_name(report(fake_prometheus(week).url, capsys)["providers"])
     a = providers["prov-a"]
     # This week: 2 watched hours with 6 buffering and 10 slow minutes, 2 failovers away and 1 connect failure.
     assert a["per_hour"] == pytest.approx(
-        {"buffering_minutes": 3.0, "slow_minutes": 5.0, "failovers_away": 1.0, "connect_failures": 0.5}
+        {
+            "buffering_minutes": 3.0,
+            "slow_minutes": 5.0,
+            "failovers_away": 1.0,
+            "connect_failures": 0.5,
+            "repeat_buffering": 0.0,
+            "failover_buffering_seconds": 0.0,
+        }
     )
     # The 4 weeks before: 10 watched hours with 60 buffering and 30 slow minutes, no failovers and the four
     # connect failures an hour before the week began.
-    assert a["baseline_per_hour"] == pytest.approx(
-        {"buffering_minutes": 6.0, "slow_minutes": 3.0, "failovers_away": 0.0, "connect_failures": 0.4}
+    assert a["norm_per_hour"] == pytest.approx(
+        {
+            "buffering_minutes": 6.0,
+            "slow_minutes": 3.0,
+            "failovers_away": 0.0,
+            "connect_failures": 0.4,
+            "repeat_buffering": 0.0,
+            "failover_buffering_seconds": 0.0,
+        }
     )
-    assert providers["prov-b"]["baseline_per_hour"] is None  # nothing watched in the 4 weeks before
+    assert providers["prov-b"]["norm_per_hour"] is None  # nothing watched in the 4 weeks before
+
+
+def buffering_events(rd, speed, repeat, steps):
+    labels = {
+        "event": "channel_buffering",
+        "provider": "prov-a",
+        "channel_uuid": "u1",
+        "channel_name": "Sports One",
+        "reason": "",
+        "guide_source": "",
+        "speed": speed,
+        "repeat": repeat,
+    }
+    return (labels, rd.increments(steps))
+
+
+def test_scorecard_reports_repeat_buffering_speed_at_trip_and_buffering_before_failover_with_norms(
+    fake_prometheus, week, rd, capsys
+):
+    game, base = rd.at(1, 20), rd.START - 7 * 24 * 3600
+    week["dispatcharr:events:increase1m"] += [
+        # This week: 5 buffering events, one of them a repeat; one stalled of the 4 with a known speed.
+        buffering_events(rd, "stalled", "0", [(game + 40 * 60, 1)]),
+        buffering_events(rd, "slow", "0", [(game + 41 * 60, 1)]),
+        buffering_events(rd, "slow", "1", [(game + 45 * 60, 1)]),
+        buffering_events(rd, "marginal", "0", [(game + 60 * 60, 1)]),
+        buffering_events(rd, "unknown", "0", [(game + 61 * 60, 1)]),
+        # The 4 weeks before: 10 with a known speed, one stalled; 2 repeats over 10 watched hours.
+        buffering_events(rd, "stalled", "0", [(base, 1)]),
+        buffering_events(rd, "slow", "1", [(base + 600, 2)]),
+        buffering_events(rd, "slow", "0", [(base + 1200, 2)]),
+        buffering_events(rd, "marginal", "0", [(base + 1800, 5)]),
+    ]
+    week["dispatcharr:failover_buffering_seconds:increase1m"] = [
+        (
+            {"provider": "prov-a", "channel_uuid": "u1", "channel_name": "Sports One"},
+            {game + 46 * 60: 21.5, game + 70 * 60: 30.25, base + 2400: 120.0},
+        )
+    ]
+    a = by_name(report(fake_prometheus(week).url, capsys)["providers"])["prov-a"]
+    assert a["repeat_buffering"] == 1
+    assert a["speed_at_trip"] == {"stalled": 1, "slow": 2, "marginal": 1, "unknown": 1}
+    assert a["stalled_share"] == pytest.approx(0.25)
+    assert a["norm_stalled_share"] == pytest.approx(0.1)
+    assert a["failover_buffering_seconds"] == 52  # 21.5 + 30.25, rounded
+    assert a["per_hour"]["repeat_buffering"] == pytest.approx(0.5)
+    assert a["norm_per_hour"]["repeat_buffering"] == pytest.approx(0.2)
+    assert a["per_hour"]["failover_buffering_seconds"] == pytest.approx(25.875)
+    assert a["norm_per_hour"]["failover_buffering_seconds"] == pytest.approx(12.0)
+
+
+def norms(provider):
+    return (provider["norm_healthy_share"], provider["norm_per_hour"], provider["norm_stalled_share"])
+
+
+def test_within_four_weeks_of_a_measurement_break_there_are_no_norms_and_the_report_says_why(
+    fake_prometheus, week, capsys
+):
+    # The reported week starts 23 Nov; the 4 weeks before it start 26 Oct. A break on 9 Nov falls inside them.
+    breaks = "2026-10-01=An older break;2026-11-09=Dispatcharr 0.35 stream analysis;2026-12-14=Not yet"
+    data = report(fake_prometheus(week).url, capsys, MEASUREMENT_BREAKS=breaks)
+    assert data["norm_break"] == {
+        "date": "2026-11-09",
+        "reason": "Dispatcharr 0.35 stream analysis",
+        "norms_from": "2026-12-14",  # the first report whose 4 weeks before all follow the break
+    }
+    a = by_name(data["providers"])["prov-a"]
+    assert norms(a) == (None, None, None)
+    assert a["per_hour"] is not None  # this week's own figures stay
+
+
+def test_four_weeks_after_a_measurement_break_norms_come_only_from_the_weeks_after_it(fake_prometheus, week, capsys):
+    data = report(fake_prometheus(week).url, capsys, MEASUREMENT_BREAKS="2026-10-26=Dispatcharr 0.35 stream analysis")
+    assert data["norm_break"] is None
+    a = by_name(data["providers"])["prov-a"]
+    assert a["norm_healthy_share"] == pytest.approx(0.95, abs=1e-4)
+
+
+def test_measurement_breaks_that_do_not_parse_are_refused(fake_prometheus, week):
+    environ = {"DISPATCHARR_API_KEY": "key", "WEBHOOK_SECRET": "s", "PROMETHEUS_URL": "http://127.0.0.1:9"}
+    with pytest.raises(SystemExit, match="MEASUREMENT_BREAKS"):
+        main(["report"], environ | {"MEASUREMENT_BREAKS": "28 Dec=Dispatcharr 0.35"})
+    with pytest.raises(SystemExit, match="MEASUREMENT_BREAKS"):
+        main(["report"], environ | {"MEASUREMENT_BREAKS": "2026-12-28"})
+
+
+def test_a_week_in_which_dispatcharrs_version_changed_is_noted_and_comparisons_are_unchanged(
+    fake_prometheus, week, rd, capsys
+):
+    before = report(fake_prometheus(week).url, capsys)
+    week["dispatcharr_info"] = [
+        ({"version": "0.34.1"}, {t: 1 for t in range(rd.START, rd.at(3, 0), 3600)}),
+        ({"version": "0.35.1"}, {t: 1 for t in range(rd.at(3, 0), rd.END + 1, 3600)}),
+    ]
+    data = report(fake_prometheus(week).url, capsys)
+    assert data["dispatcharr"]["versions"] == ["0.34.1", "0.35.1"]
+    assert norms(by_name(data["providers"])["prov-a"]) == norms(by_name(before["providers"])["prov-a"])
+    assert before["dispatcharr"]["versions"] == []
+
+
+def test_an_upgrade_just_before_the_week_began_is_noted(fake_prometheus, week, rd, capsys):
+    week["dispatcharr_info"] = [
+        ({"version": "0.34.1"}, {rd.START - 7200: 1, rd.START - 3600: 1}),
+        ({"version": "0.35.1"}, {t: 1 for t in range(rd.START, rd.END + 1, 3600)}),  # upgraded just before
+    ]
+    data = report(fake_prometheus(week).url, capsys)
+    assert data["dispatcharr"]["versions"] == ["0.34.1", "0.35.1"]

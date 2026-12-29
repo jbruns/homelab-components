@@ -236,3 +236,6 @@ def test_the_pinned_exporter_plugin_serves_the_series_the_recording_rules_read(u
     used = [line for line in text.splitlines() if line.startswith("dispatcharr_profile_connections{")]
     assert any('account_name="contract-provider"' in line and line.endswith(" 2") for line in limit), limit
     assert any('account_name="contract-provider"' in line for line in used), used
+    # The report notes a week in which this version changes.
+    version = call(dispatcharr.url, "/api/core/version/")["version"]
+    assert f'dispatcharr_info{{version="{version}"}} 1' in text.splitlines(), version

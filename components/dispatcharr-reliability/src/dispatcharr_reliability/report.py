@@ -6,10 +6,13 @@ and a dashboard summing the same rules always agree.
 """
 
 import difflib
+import math
 import re
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, time, timedelta
+
+from dispatcharr_reliability.events import SPEED_BAND_NAMES as SPEED_BANDS
 
 WATCHED = "channel:dispatcharr_watched:bool"
 HEALTHY = "channel:dispatcharr_healthy:bool"
@@ -24,7 +27,10 @@ COVERAGE = "dispatcharr:reliability_coverage:bool"
 UPTIME = "dispatcharr:uptime:bool"
 MEMORY = "dispatcharr:memory_usage:ratio"
 START_TIME = "dispatcharr:start_time:seconds"
+# The exporter plugin's; its `version` label is Dispatcharr's version.
+DISPATCHARR_INFO = "dispatcharr_info"
 EVENTS = "dispatcharr:events:increase1m"
+FAILOVER_SECONDS = "dispatcharr:failover_buffering_seconds:increase1m"
 PROVIDER_ERROR = "provider:dispatcharr_refresh_error:bool"
 PROVIDER_STREAMS = "provider:dispatcharr_streams:count"
 PROVIDER_EXPIRY = "provider:dispatcharr_expiry_timestamp_seconds:min"
@@ -42,8 +48,8 @@ GUIDE_REACH = "guide_source:dispatcharr_guide_reach_hours:median"
 DAY = 86400
 
 MINUTE = 60
-BASELINE_STEP = 300
-BASELINE_WEEKS = 4
+NORM_STEP = 300
+NORM_WEEKS = 4
 # A Guide Source whose typical reach fell this many hours below its Norm goes on the worklist.
 GUIDE_REACH_DROP_HOURS = 24
 CONNECT_FAILURES = ("connection_failed", "connection_exception")
@@ -64,6 +70,9 @@ class Settings:
     event_healthy_min: float = 0.95
     guide_error_hours: float = 24
     reorder_min_minutes: float = 60
+    # ((date, reason), ...): from each date a figure is measured differently, so a Norm uses only the weeks after
+    # the latest one.
+    measurement_breaks: tuple = ()
 
 
 def week_ending(day, tz):
@@ -112,6 +121,12 @@ def headline(prom, start, end, settings):
     coverage = _total(_sum_minutes(prom, COVERAGE, start, end)) / minutes
     uptime = _total(_sum_minutes(prom, UPTIME, start, end)) / minutes
     memory = [v for _, v in prom.query(f"max_over_time({MEMORY}[{int(end - start)}s:{MINUTE}s])", end)]
+    # From an hour before the week, so the version running as it began counts and an upgrade just before is seen.
+    first_seen = {}
+    for labels, points in prom.query_range(DISPATCHARR_INFO, start - 3600, end, 3600):
+        if points and labels.get("version"):
+            version = labels["version"]
+            first_seen[version] = min(first_seen.get(version, points[0][0]), points[0][0])
     restarts = 0
     for _, points in prom.query_range(START_TIME, start, end, MINUTE):
         restarts += sum(1 for (_, a), (_, b) in zip(points, points[1:], strict=False) if b != a)
@@ -122,6 +137,8 @@ def headline(prom, start, end, settings):
             "availability": round(uptime, 6),
             "restarts": restarts,
             "peak_memory": max(memory) if memory else None,
+            # Every version seen in the week, oldest first: more than one means it changed.
+            "versions": sorted(first_seen, key=first_seen.get),
         },
     }
 
@@ -136,16 +153,16 @@ def providers(prom, start, end, settings):
         key: _by(_sum_minutes(prom, rule, start, end), "provider")
         for key, rule in (("watched", WATCHED), ("healthy", HEALTHY), ("buffering", BUFFERING), ("slow", SLOW))
     }
-    base_start = start - BASELINE_WEEKS * week
-    baseline = {
-        key: _by(_sum_minutes(prom, rule, base_start, start, BASELINE_STEP), "provider")
+    norm_start = start - NORM_WEEKS * week
+    norm = {
+        key: _by(_sum_minutes(prom, rule, norm_start, start, NORM_STEP), "provider")
         for key, rule in (("watched", WATCHED), ("healthy", HEALTHY), ("buffering", BUFFERING), ("slow", SLOW))
     }
-    failovers, connect_failures = _provider_events(counter_increases(prom, start, end))
-    # The events rule is recorded once a minute, so summing its samples over the 4 weeks is their total.
-    baseline["failovers"], baseline["connect_failures"] = _provider_events(
-        prom.query(f"sum_over_time({EVENTS}[{BASELINE_WEEKS * week}s])", start)
-    )
+    events = _provider_events(counter_increases(prom, start, end))
+    # The per-minute rules are recorded once a minute, so summing their samples over a span is its total.
+    norm_events = _provider_events(prom.query(f"sum_over_time({EVENTS}[{NORM_WEEKS * week}s])", start))
+    seconds = _by_provider(prom.query(f"sum_over_time({FAILOVER_SECONDS}[{week}s])", end))
+    norm_seconds = _by_provider(prom.query(f"sum_over_time({FAILOVER_SECONDS}[{NORM_WEEKS * week}s])", start))
     peak = {
         lbl.get("provider"): v for lbl, v in prom.query(f"max_over_time({CONNECTION_USAGE}[{week}s:{MINUTE}s])", end)
     }
@@ -160,15 +177,17 @@ def providers(prom, start, end, settings):
     }
     expiry = {lbl.get("provider"): v for lbl, v in prom.query(f"last_over_time({PROVIDER_EXPIRY}[86400s])", end)}
 
-    def per_hour(watched, buffering, slow, failovers_away, connect_failures):
+    def per_hour(watched, buffering, slow, e, failover_seconds):
         if not watched:
             return None
         hours = watched / 60
         return {
             "buffering_minutes": round(buffering / hours, 4),
             "slow_minutes": round(slow / hours, 4),
-            "failovers_away": round(failovers_away / hours, 4),
-            "connect_failures": round(connect_failures / hours, 4),
+            "failovers_away": round(e["failovers"] / hours, 4),
+            "connect_failures": round(e["connect_failures"] / hours, 4),
+            "repeat_buffering": round(e["repeat_buffering"] / hours, 4),
+            "failover_buffering_seconds": round(failover_seconds / hours, 4),
         }
 
     rows = []
@@ -176,7 +195,8 @@ def providers(prom, start, end, settings):
         watched = figures["watched"].get(name, 0)
         healthy = figures["healthy"].get(name, 0)
         streams = streams_end.get(name)
-        b = {key: values.get(name, 0) for key, values in baseline.items()}
+        n = {key: values.get(name, 0) for key, values in norm.items()}
+        week_events, norm_week_events = events.get(name, Counter()), norm_events.get(name, Counter())
         rows.append(
             {
                 "name": name,
@@ -186,19 +206,24 @@ def providers(prom, start, end, settings):
                 "slow_minutes": round(figures["slow"].get(name, 0)),
                 "healthy_share": _share(healthy, watched),
                 "unhealthy_per_hour": round((watched - healthy) / (watched / 60), 4) if watched else None,
-                "baseline_healthy_share": _share(b["healthy"], b["watched"]),
+                "norm_healthy_share": _share(n["healthy"], n["watched"]),
                 "per_hour": per_hour(
                     watched,
                     figures["buffering"].get(name, 0),
                     figures["slow"].get(name, 0),
-                    failovers.get(name, 0),
-                    connect_failures.get(name, 0),
+                    week_events,
+                    seconds.get(name, 0),
                 ),
-                "baseline_per_hour": per_hour(
-                    b["watched"], b["buffering"], b["slow"], b["failovers"], b["connect_failures"]
+                "norm_per_hour": per_hour(
+                    n["watched"], n["buffering"], n["slow"], norm_week_events, norm_seconds.get(name, 0)
                 ),
-                "failovers_away": round(failovers.get(name, 0)),
-                "connect_failures": round(connect_failures.get(name, 0)),
+                "failovers_away": round(week_events["failovers"]),
+                "connect_failures": round(week_events["connect_failures"]),
+                "repeat_buffering": round(week_events["repeat_buffering"]),
+                "speed_at_trip": {band: round(week_events[band]) for band in SPEED_BANDS},
+                "stalled_share": _stalled_share(week_events),
+                "norm_stalled_share": _stalled_share(norm_week_events),
+                "failover_buffering_seconds": round(seconds.get(name, 0)),
                 "peak_connection_usage": peak.get(name),
                 "minutes_at_limit": at_limit.get(name, 0),
                 "refresh_error_minutes": round(refresh_errors.get(name, 0)),
@@ -215,15 +240,32 @@ def providers(prom, start, end, settings):
 
 
 def _provider_events(rows):
-    """({provider: failovers away}, {provider: connect failures}) from [(labels, count)] of the events rule."""
-    failovers, connect_failures = {}, {}
+    """{provider: Counter of failovers, connect_failures, repeat_buffering and buffering by speed band at the trip}
+    from [(labels, count)] of the events rule."""
+    out = {}
     for labels, count in rows:
-        provider = labels.get("provider", "")
-        if labels.get("event") == "channel_failover":
-            failovers[provider] = failovers.get(provider, 0) + count
-        elif labels.get("event") == "channel_error" and labels.get("reason") in CONNECT_FAILURES:
-            connect_failures[provider] = connect_failures.get(provider, 0) + count
-    return failovers, connect_failures
+        figures = out.setdefault(labels.get("provider", ""), Counter())
+        event = labels.get("event")
+        if event == "channel_failover":
+            figures["failovers"] += count
+        elif event == "channel_error" and labels.get("reason") in CONNECT_FAILURES:
+            figures["connect_failures"] += count
+        elif event == "channel_buffering":
+            figures[labels.get("speed") or "unknown"] += count
+            figures["repeat_buffering"] += count if labels.get("repeat") == "1" else 0
+    return out
+
+
+def _stalled_share(figures):
+    """Stalled buffering events among those whose speed is known, or None without any."""
+    return _share(figures["stalled"], sum(figures[band] for band in SPEED_BANDS if band != "unknown"))
+
+
+def _by_provider(rows):
+    out = {}
+    for labels, value in rows:
+        out[labels.get("provider", "")] = out.get(labels.get("provider", ""), 0) + value
+    return out
 
 
 def _minutes_by_channel(prom, rule, start, end):
@@ -386,7 +428,7 @@ def guide_sources(prom, start, end):
     status = {lbl.get("guide_source"): lbl.get("status") for lbl, v in _latest(prom, GUIDE_STATUS, end) if v >= 1}
     errors = _by(_sum_minutes(prom, GUIDE_ERROR, start, end), "guide_source")
     staleness = {}
-    for lbl, points in prom.query_range(GUIDE_UPDATED, start + BASELINE_STEP, end, BASELINE_STEP):
+    for lbl, points in prom.query_range(GUIDE_UPDATED, start + NORM_STEP, end, NORM_STEP):
         staleness[lbl.get("guide_source")] = max((t - v for t, v in points), default=0) / 3600
     events_now = {u for u, lbl in _channel_info(prom, end).items() if lbl.get("event") == "1"}
     channels, covered = {}, {}
@@ -397,8 +439,8 @@ def guide_sources(prom, start, end):
         channels[name] = channels.get(name, 0) + 1
         covered[name] = covered.get(name, 0) + (1 if reach > 0 else 0)
     # The week's lowest typical reach, against its Norm: the mean over the 4 weeks before.
-    low = _by_source(prom.query(f"min_over_time({GUIDE_REACH}[{week}s:{BASELINE_STEP}s])", end))
-    norm = _by_source(prom.query(f"avg_over_time({GUIDE_REACH}[{BASELINE_WEEKS * week}s:{BASELINE_STEP}s])", start))
+    low = _by_source(prom.query(f"min_over_time({GUIDE_REACH}[{week}s:{NORM_STEP}s])", end))
+    norm = _by_source(prom.query(f"avg_over_time({GUIDE_REACH}[{NORM_WEEKS * week}s:{NORM_STEP}s])", start))
     names = sorted(set(status) | set(errors) | set(staleness) | set(channels) | set(low))
     return (
         [
@@ -478,9 +520,9 @@ def worklist(prom, start, end, data, settings):
         labels = dict(labels)
         watched_provider.setdefault(labels.get("channel_uuid"), Counter())[labels.get("provider", "")] += minutes
 
-    span = BASELINE_WEEKS * int(end - start)
+    span = NORM_WEEKS * int(end - start)
     long = {
-        key: _by(_sum_minutes(prom, rule, end - span, end, BASELINE_STEP), "channel_uuid")
+        key: _by(_sum_minutes(prom, rule, end - span, end, NORM_STEP), "channel_uuid")
         for key, rule in (
             ("watched", WATCHED),
             ("healthy", HEALTHY),
@@ -500,7 +542,7 @@ def worklist(prom, start, end, data, settings):
             add(
                 "reorder_sources",
                 name[uuid],
-                nxt / BASELINE_WEEKS,  # per week, like the other impacts
+                nxt / NORM_WEEKS,  # per week, like the other impacts
                 f"Reorder the Sources on {name[uuid]}: it played its second Source for {round(nxt)} of "
                 f"{round(total)} watched minutes over 4 weeks.",
             )
@@ -580,6 +622,29 @@ def is_quiet(data, settings):
     return not (trouble or data["partial"] or data["worklist"]["items"] or data["worklist"]["more"])
 
 
+def norm_break(start, end, tz, breaks):
+    """The latest Measurement Break up to the week's end, if the Norm weeks before `start` reach back past it."""
+    week = end - start
+    dated = [(datetime.combine(day, time(0), tz).timestamp(), day, reason) for day, reason in breaks]
+    past = [b for b in dated if b[0] < end]
+    if not past:
+        return None
+    at, day, reason = max(past)
+    if at <= start - NORM_WEEKS * week:
+        return None
+    # The first week whose Norm weeks all follow the break, and the day its report covers up to.
+    weeks = math.ceil((at + NORM_WEEKS * week - start) / week)
+    first_report = datetime.fromtimestamp(start + (weeks + 1) * week, tz).date()
+    return {"date": day.isoformat(), "reason": reason, "norms_from": first_report.isoformat()}
+
+
+def _withhold_norms(data):
+    for p in data["providers"]:
+        p["norm_healthy_share"] = p["norm_per_hour"] = p["norm_stalled_share"] = None
+    for g in data["guide_sources"]:
+        g["reach_norm_hours"] = None
+
+
 def build(prom, start, end, tz, settings):
     """The report for (start, end] as plain data."""
     data = {
@@ -599,6 +664,9 @@ def build(prom, start, end, tz, settings):
         p["guide"] = (
             {"status": g["status"], "error_minutes": g["error_minutes"], "coverage": g["coverage"]} if g else None
         )
+    data["norm_break"] = norm_break(start, end, tz, settings.measurement_breaks)
+    if data["norm_break"]:
+        _withhold_norms(data)
     data["worklist"] = worklist(prom, start, end, data, settings)
     data["quiet"] = is_quiet(data, settings)
     return data

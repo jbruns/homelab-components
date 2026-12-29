@@ -40,6 +40,23 @@ def parse_event_body(body, content_type):
         return None
 
 
+def measurement_breaks(value):
+    """((date, reason), ...) from `YYYY-MM-DD=reason;YYYY-MM-DD=reason`."""
+    breaks = []
+    for item in (part.strip() for part in value.split(";")):
+        if not item:
+            continue
+        day, _, reason = item.partition("=")
+        try:
+            when = date.fromisoformat(day.strip())
+        except ValueError:
+            raise SystemExit(f"MEASUREMENT_BREAKS: expected YYYY-MM-DD=reason, got {item!r}") from None
+        if not reason.strip():
+            raise SystemExit(f"MEASUREMENT_BREAKS: expected YYYY-MM-DD=reason, got {item!r}")
+        breaks.append((when, reason.strip()))
+    return tuple(breaks)
+
+
 def _flag(value):
     return str(value).strip().lower() in ("1", "true", "yes", "on")
 
@@ -55,6 +72,7 @@ class Config:
     refresh_interval: float
     guide_refresh_interval: float
     guide_reach_days: int
+    buffering_repeat_minutes: float
     report_enabled: bool
     prometheus_url: str
     tz: ZoneInfo
@@ -84,6 +102,7 @@ class Config:
             refresh_interval=float(environ.get("REFRESH_INTERVAL", "600")),
             guide_refresh_interval=float(environ.get("GUIDE_REFRESH_INTERVAL", "3600")),
             guide_reach_days=int(environ.get("GUIDE_REACH_DAYS", "4")),
+            buffering_repeat_minutes=float(environ.get("BUFFERING_REPEAT_MINUTES", "10")),
             report_enabled=_flag(environ.get("REPORT_ENABLED", "true")),
             prometheus_url=environ.get("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/"),
             tz=ZoneInfo(environ.get("TZ", "UTC")),
@@ -104,6 +123,7 @@ class Config:
                 expiry_warn_days=float(environ.get("EXPIRY_WARN_DAYS", "14")),
                 event_healthy_min=float(environ.get("EVENT_HEALTHY_MIN", "0.95")),
                 guide_error_hours=float(environ.get("GUIDE_ERROR_HOURS", "24")),
+                measurement_breaks=measurement_breaks(environ.get("MEASUREMENT_BREAKS", "")),
             ),
         )
 
@@ -253,6 +273,7 @@ def serve(config, state=None, start_threads=True):
     It starts the API refresher and, if enabled, the weekly report loop, unless `start_threads` is false.
     """
     state = state or State()
+    state.events.repeat_seconds = config.buffering_repeat_minutes * 60
     stop = threading.Event()
     reporter = Reporter(config, state)
 

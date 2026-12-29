@@ -251,3 +251,13 @@ def test_a_week_with_almost_no_data_is_one_no_data_line(fake_prometheus, quiet, 
     assert messages[0]["embeds"][0]["description"].startswith(
         "No reliability data for 23–29 Nov 2026: the figures cover only 2.4% of the week."
     )
+
+
+def test_within_four_weeks_of_a_measurement_break_typical_reach_has_no_norm_and_no_worklist_action(
+    fake_prometheus, quiet, rd, capsys
+):
+    quiet[REACH] = [({"guide_source": "prov-a"}, reach(rd, rd.run(rd.at(3, 0), 6 * 60, 30.0, step=300)))]
+    data = report(fake_prometheus(quiet).url, capsys, MEASUREMENT_BREAKS="2026-11-16=Dispatcharr 0.35 stream analysis")
+    guide = data["guide_sources"][0]
+    assert (guide["reach_hours"], guide["reach_norm_hours"]) == (30, None)
+    assert ("guide_reach", "prov-a") not in items(data)
