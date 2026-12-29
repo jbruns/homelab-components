@@ -11,14 +11,14 @@ import time
 import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from zoneinfo import ZoneInfo
 
 from dispatcharr_reliability import discord
 from dispatcharr_reliability.events import COUNTED, EventCounts
-from dispatcharr_reliability.inventory import DispatcharrApi, Inventory, snapshot
-from dispatcharr_reliability.metrics import render
+from dispatcharr_reliability.inventory import DispatcharrApi, Guide, snapshot
+from dispatcharr_reliability.metrics import render, render_inventory
 from dispatcharr_reliability.prom import Prometheus
 from dispatcharr_reliability.report import Settings, build, week_ending
 
@@ -53,7 +53,8 @@ class Config:
     port: int
     timeout: float
     refresh_interval: float
-    guide_days: int
+    guide_refresh_interval: float
+    guide_reach_days: int
     report_enabled: bool
     prometheus_url: str
     tz: ZoneInfo
@@ -81,7 +82,8 @@ class Config:
             port=int(environ.get("PORT", "9105")),
             timeout=float(environ.get("TIMEOUT", "10")),
             refresh_interval=float(environ.get("REFRESH_INTERVAL", "600")),
-            guide_days=int(environ.get("GUIDE_DAYS", "3")),
+            guide_refresh_interval=float(environ.get("GUIDE_REFRESH_INTERVAL", "3600")),
+            guide_reach_days=int(environ.get("GUIDE_REACH_DAYS", "4")),
             report_enabled=_flag(environ.get("REPORT_ENABLED", "true")),
             prometheus_url=environ.get("PROMETHEUS_URL", "http://prometheus:9090").rstrip("/"),
             tz=ZoneInfo(environ.get("TZ", "UTC")),
@@ -117,21 +119,33 @@ def prometheus(config):
 
 @dataclass
 class State:
-    inventory: Inventory | None = None
+    # The inventory's /metrics lines, rendered at each refresh: the Inventory itself is not kept.
+    inventory_text: str | None = None
+    guide: Guide | None = None
     api_up: bool = False
     last_refresh: float | None = None
+    last_guide_refresh: float | None = None
     events: EventCounts = field(default_factory=EventCounts)
     last_report: float | None = None
     last_report_success: bool | None = None
     first_refresh: threading.Event = field(default_factory=threading.Event)
 
 
-def refresh(config, state):
-    """Read Dispatcharr once; on failure keep serving, with up 0."""
+def refresh(config, state, now=None):
+    """Read Dispatcharr once, and its guide data when GUIDE_REFRESH_INTERVAL has passed; on failure keep serving, with
+    up 0. A failed guide read is tried again at the next refresh."""
     api = DispatcharrApi(config.dispatcharr_url, config.api_key, config.timeout)
+    now = time.time() if now is None else now
+    if state.last_guide_refresh is None or now - state.last_guide_refresh >= config.guide_refresh_interval:
+        state.guide = None  # read it again; drop the old one first
     try:
-        state.inventory = snapshot(api, config.providers, guide_days=config.guide_days)
-        state.api_up, state.last_refresh = True, time.time()
+        inventory, guide = snapshot(
+            api, config.providers, datetime.fromtimestamp(now, UTC), state.guide, config.guide_reach_days
+        )
+        if guide is not state.guide:
+            state.last_guide_refresh = now
+        state.guide, state.inventory_text = guide, render_inventory(inventory)
+        state.api_up, state.last_refresh = True, now
     except Exception as e:  # report down, keep serving
         print(f"Dispatcharr API read failed: {type(e).__name__}", file=sys.stderr, flush=True)
         state.api_up = False

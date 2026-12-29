@@ -3,10 +3,15 @@
 Through the public interface only: a stand-in Dispatcharr API in, the served /metrics out.
 """
 
+import time
+import urllib.parse
 from contextlib import contextmanager
 from datetime import UTC, datetime, timedelta
 
-from dispatcharr_reliability.app import Config, serve
+import pytest
+
+from dispatcharr_reliability.app import Config, State, refresh, serve
+from dispatcharr_reliability.metrics import render
 
 
 def iso(dt):
@@ -223,14 +228,83 @@ def test_counts_each_channels_sources_providers_and_non_provider_sources(fake_di
     assert others == {"u1": 0, "u2": 0, "u3": 0, "u4": 0, "u5": 1}
 
 
-def test_reports_guide_assignment_and_upcoming_programs_per_channel(fake_dispatcharr, scrape):
+def test_reports_guide_assignment_per_channel(fake_dispatcharr, scrape):
     with running(config(fake_dispatcharr(API).url)) as url:
         m = scrape(url + "/metrics")
     assigned = {lbl["channel_uuid"]: v for lbl, v in m.series("dispatcharr_reliability_channel_guide_assigned")}
     assert assigned == {"u1": 1, "u2": 1, "u3": 0, "u4": 0, "u5": 0}
-    # Programs still to end: u1 has two; u2's only program ended yesterday.
-    assert m.value("dispatcharr_reliability_channel_guide_programs", channel_uuid="u1", guide_source="prov-a") == 2
-    assert m.value("dispatcharr_reliability_channel_guide_programs", channel_uuid="u2", guide_source="free-guide") == 0
+    assert m.series("dispatcharr_reliability_channel_guide_programs") == []
+
+
+def program(tvg, start, end, id=None, title="Show"):
+    return {
+        "id": id or f"{tvg}-{start}",
+        "tvg_id": tvg,
+        "title": title,
+        "is_live": False,
+        "start_time": iso(start),
+        "end_time": iso(end),
+    }
+
+
+def reach_api(now):
+    """Five Channels, each with its own guide data: how far ahead each one's programs reach."""
+    tvgs = ["far.tv", "forty.tv", "none.tv", "dummy.tv", "span.tv"]
+    programs = [program("far.tv", now + timedelta(hours=h), now + timedelta(hours=h + 6)) for h in range(-2, 130, 6)]
+    programs += [program("forty.tv", now + timedelta(hours=h), now + timedelta(hours=h + 2)) for h in range(0, 40, 2)]
+    programs += [program("none.tv", now - timedelta(hours=5), now - timedelta(hours=1))]
+    programs += [
+        program("dummy.tv", now + timedelta(hours=h), now + timedelta(hours=h + 4), id=f"dummy-custom-{h}")
+        for h in range(0, 96, 4)
+    ]
+    programs += [
+        program("span.tv", now - timedelta(hours=1), now + timedelta(hours=5)),
+        program("span.tv", now + timedelta(hours=5), now + timedelta(hours=7)),
+    ]
+    return API | {
+        "/api/channels/channels/": [
+            channel(10 + i, f"r{i}", 300 + i, tvg, 1, [11], epg=600 + i) for i, tvg in enumerate(tvgs)
+        ],
+        "/api/epg/epgdata/": [
+            {"id": 600 + i, "epg_source": 1, "tvg_id": tvg, "name": tvg} for i, tvg in enumerate(tvgs)
+        ],
+        "/api/epg/grid/": {"data": programs},
+    }
+
+
+def test_guide_reach_is_how_far_ahead_each_channels_guide_extends_capped_at_the_look_ahead(fake_dispatcharr, scrape):
+    with running(config(fake_dispatcharr(reach_api(datetime.now(UTC))).url)) as url:
+        m = scrape(url + "/metrics")
+    reach = {lbl["channel_uuid"]: v for lbl, v in m.series("dispatcharr_reliability_channel_guide_reach_hours")}
+    assert {lbl["guide_source"] for lbl, _ in m.series("dispatcharr_reliability_channel_guide_reach_hours")} == {
+        "prov-a"
+    }
+    assert reach["r0"] == 96  # past the 4-day look-ahead: capped
+    assert reach["r1"] == pytest.approx(40, abs=0.1)
+    assert reach["r2"] == 0  # a Guide Source, but nothing still to come
+    assert reach["r3"] == 0  # only synthetic dummy programs
+    assert reach["r4"] == pytest.approx(7, abs=0.1)  # its last program spans two 6-hour slices
+
+
+def test_guide_reach_looks_ahead_the_configured_number_of_days(fake_dispatcharr, scrape):
+    with running(config(fake_dispatcharr(reach_api(datetime.now(UTC))).url, GUIDE_REACH_DAYS="1")) as url:
+        m = scrape(url + "/metrics")
+    reach = {lbl["channel_uuid"]: v for lbl, v in m.series("dispatcharr_reliability_channel_guide_reach_hours")}
+    assert (reach["r0"], reach["r1"]) == (24, 24)
+
+
+def test_the_grid_is_read_in_windows_of_at_most_six_hours(fake_dispatcharr, scrape):
+    api = fake_dispatcharr(reach_api(datetime.now(UTC)))
+    with running(config(api.url)) as url:
+        scrape(url + "/metrics")
+    windows = []
+    for _, path, _, _ in api.requests:
+        if path.startswith("/api/epg/grid/"):
+            q = urllib.parse.parse_qs(urllib.parse.urlsplit(path).query)
+            lo, hi = (datetime.fromisoformat(q[k][0].replace("Z", "+00:00")) for k in ("start", "end"))
+            windows.append((lo, hi))
+    assert windows and all(hi - lo <= timedelta(hours=6) for lo, hi in windows)
+    assert max(hi for _, hi in windows) - min(lo for lo, _ in windows) >= timedelta(days=4)
 
 
 def test_reports_the_live_program_airing_now(fake_dispatcharr, scrape):
@@ -286,18 +360,93 @@ def test_healthz_answers_without_calling_dispatcharr(http_server):
         assert r.status == 200
 
 
-def test_guide_coverage_looks_ahead_the_configured_number_of_days(fake_dispatcharr, scrape):
-    later = {
-        "tvg_id": "one.tv",
-        "title": "Two Days On",
-        "is_live": False,
-        "start_time": iso(NOW + timedelta(days=2)),
-        "end_time": iso(NOW + timedelta(days=2, hours=1)),
+T0 = time.time()
+
+
+def reads(api, path):
+    return sum(1 for _, p, _, _ in api.requests if urllib.parse.urlsplit(p).path == path)
+
+
+def test_guide_data_is_read_on_its_own_slower_interval(fake_dispatcharr, samples):
+    api = fake_dispatcharr(reach_api(datetime.now(UTC)))
+    cfg, state, t = config(api.url, GUIDE_REFRESH_INTERVAL="3600"), State(), time.time()
+    refresh(cfg, state, now=t)
+    refresh(cfg, state, now=t + 600)
+    assert (reads(api, "/api/channels/channels/"), reads(api, "/api/epg/epgdata/")) == (2, 1)
+    m = samples(render(state))
+    assert m.value("dispatcharr_reliability_channel_guide_reach_hours", channel_uuid="r0", guide_source="prov-a") == 96
+    assert m.value("dispatcharr_reliability_last_guide_refresh_timestamp_seconds") == t
+    refresh(cfg, state, now=t + 3600)
+    assert reads(api, "/api/epg/epgdata/") == 2
+    assert samples(render(state)).value("dispatcharr_reliability_last_guide_refresh_timestamp_seconds") == t + 3600
+
+
+def test_a_channel_given_new_guide_data_has_it_read_at_the_next_refresh(fake_dispatcharr, samples):
+    data = reach_api(datetime.now(UTC))
+    data["/api/epg/epgdata/"] = data["/api/epg/epgdata/"] + [{"id": 605, "epg_source": 2, "tvg_id": "x", "name": "X"}]
+    api = fake_dispatcharr(data)
+    cfg, state = config(api.url), State()
+    refresh(cfg, state, now=T0)
+    data["/api/channels/channels/"] = data["/api/channels/channels/"] + [
+        channel(99, "new", 399, "New", 1, [11], epg=605)
+    ]
+    refresh(cfg, state, now=T0 + 600)
+    assert reads(api, "/api/epg/epgdata/") == 2
+    assert samples(render(state)).value("dispatcharr_reliability_channel_guide_assigned", channel_uuid="new") == 1
+
+
+def test_a_failed_guide_read_reports_down_and_is_tried_again_at_the_next_refresh(fake_dispatcharr, samples):
+    data = reach_api(datetime.now(UTC))
+    guide_data = data.pop("/api/epg/epgdata/")
+    api = fake_dispatcharr(data)
+    cfg, state = config(api.url), State()
+    refresh(cfg, state, now=T0)
+    assert samples(render(state)).value("dispatcharr_reliability_up") == 0
+    data["/api/epg/epgdata/"] = guide_data
+    refresh(cfg, state, now=T0 + 600)
+    m = samples(render(state))
+    assert m.value("dispatcharr_reliability_up") == 1
+    assert m.value("dispatcharr_reliability_channel_guide_reach_hours", channel_uuid="r0", guide_source="prov-a") == 96
+
+
+STATUS = """Name:\tpython3
+VmPeak:\t  300000 kB
+VmHWM:\t  151552 kB
+VmRSS:\t  118784 kB
+Threads:\t4
+"""
+
+
+def test_reports_the_processs_resident_memory_and_its_high_water_mark(tmp_path, samples):
+    status = tmp_path / "status"
+    status.write_text(STATUS)
+    m = samples(render(State(), status_path=status))
+    assert m.value("process_resident_memory_bytes") == 118784 * 1024
+    assert m.value("process_resident_memory_max_bytes") == 151552 * 1024
+
+
+def test_without_a_proc_status_file_the_memory_metrics_are_left_out(tmp_path, samples):
+    m = samples(render(State(), status_path=tmp_path / "missing"))
+    assert m.series("process_resident_memory_bytes") == []
+    assert m.value("dispatcharr_reliability_up") == 0
+
+
+def test_guide_reach_counts_down_between_guide_reads(fake_dispatcharr, samples):
+    t = time.time()
+    now = datetime.fromtimestamp(t, UTC)
+    data = reach_api(now)
+    data["/api/epg/grid/"]["data"].append(program("none.tv", now, now + timedelta(minutes=30)))
+    api = fake_dispatcharr(data)
+    cfg, state = config(api.url), State()
+    refresh(cfg, state, now=t)
+    m = samples(render(state))
+    assert m.value("dispatcharr_reliability_channel_guide_reach_hours", channel_uuid="r2", guide_source="prov-a") == 0.5
+    refresh(cfg, state, now=t + 45 * 60)  # the guide is not read again within the hour
+    assert reads(api, "/api/epg/epgdata/") == 1
+    reach = {
+        lbl["channel_uuid"]: v
+        for lbl, v in samples(render(state)).series("dispatcharr_reliability_channel_guide_reach_hours")
     }
-    api = API | {"/api/epg/grid/?days=3": {"data": GRID["data"] + [later]}}
-    with running(config(fake_dispatcharr(api).url)) as url:  # GUIDE_DAYS defaults to 3
-        m = scrape(url + "/metrics")
-    assert m.value("dispatcharr_reliability_channel_guide_programs", channel_uuid="u1", guide_source="prov-a") == 3
-    with running(config(fake_dispatcharr(api).url, GUIDE_DAYS="1")) as url:
-        m = scrape(url + "/metrics")
-    assert m.value("dispatcharr_reliability_channel_guide_programs", channel_uuid="u1", guide_source="prov-a") == 2
+    assert reach["r2"] == 0  # its last program has ended
+    assert reach["r1"] == pytest.approx(40 - 0.75, abs=0.1)
+    assert reach["r0"] == 96  # still reaching the look-ahead when last read

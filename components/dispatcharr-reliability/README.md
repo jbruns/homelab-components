@@ -3,9 +3,9 @@
 Reliability data for [Dispatcharr](https://github.com/Dispatcharr/Dispatcharr) and the Providers behind it, plus a
 weekly Reliability Report posted to Discord. One process does three jobs:
 
-1. **Exporter.** It reads Dispatcharr's API every `REFRESH_INTERVAL` and serves `/metrics` with what Prometheus
-   cannot otherwise see:
-   - Channels with their Sources, Providers and guide data
+1. **Exporter.** It reads Dispatcharr's API every `REFRESH_INTERVAL`, and its guide data every
+   `GUIDE_REFRESH_INTERVAL`, and serves `/metrics` with what Prometheus cannot otherwise see:
+   - Channels with their Sources, Providers and Guide Reach
    - event Channels (the ones Dispatcharr creates automatically)
    - each Provider's catalogue status and expiry
    - each Guide Source's status
@@ -15,7 +15,8 @@ weekly Reliability Report posted to Discord. One process does three jobs:
    posts the report to a Discord webhook.
 
 A **Provider** is an M3U account that supplies live TV under a subscription. A **Source** is one stream on a Channel,
-and a Channel plays its Sources in rank order.
+and a Channel plays its Sources in rank order. A Channel's **Guide Reach** is how far ahead of now its guide data
+extends. A figure's **Norm** is its usual value over the four weeks before the reported one.
 
 ## Why
 
@@ -41,8 +42,9 @@ connection errors by Provider) or scheduled reliability reports.
 | `WEBHOOK_SECRET` | `required` | Value every Connect delivery must send in its `X-Webhook-Secret` header. |
 | `PORT` | `9105` | Port serving `/metrics`, `/healthz` and `/events/<type>`. |
 | `TIMEOUT` | `10` | Seconds to wait for Dispatcharr, Prometheus and Discord. |
-| `REFRESH_INTERVAL` | `600` | Seconds between reads of Dispatcharr's API. |
-| `GUIDE_DAYS` | `3` | Days ahead the guide coverage looks for programs. |
+| `REFRESH_INTERVAL` | `600` | Seconds between reads of Dispatcharr's Channels, Sources, Providers and live programs. |
+| `GUIDE_REFRESH_INTERVAL` | `3600` | Seconds between reads of its guide data, for Guide Reach. A failed read is retried at the next `REFRESH_INTERVAL`. |
+| `GUIDE_REACH_DAYS` | `4` | Days ahead Guide Reach looks, and its cap. |
 | `REPORT_ENABLED` | `true` | Send the weekly report from the running process. |
 | `PROMETHEUS_URL` | `http://prometheus:9090` | Prometheus holding the recording rules below and this component's metrics. |
 | `PROMETHEUS_USERNAME` | (empty) | Basic auth user for Prometheus. Empty: no auth. |
@@ -68,12 +70,13 @@ connection errors by Provider) or scheduled reliability reports.
 |---|---|
 | `dispatcharr_reliability_up` | 1 if the last API read succeeded. |
 | `dispatcharr_reliability_last_refresh_timestamp_seconds` | When the API was last read successfully. |
+| `dispatcharr_reliability_last_guide_refresh_timestamp_seconds` | When the guide data was last read successfully. |
 | `dispatcharr_reliability_channel_info{channel_uuid,channel_number,channel_name,channel_group,event}` | Each Channel. `event="1"` for an auto-created event Channel. |
 | `dispatcharr_reliability_channel_sources{channel_uuid}` | Sources on the Channel. 0 = Unsourced. |
 | `dispatcharr_reliability_channel_providers{channel_uuid}` | Distinct Providers among its Sources. |
 | `dispatcharr_reliability_channel_other_sources{channel_uuid}` | Sources from accounts that are not Providers. Single-Provider: providers 1, other 0. |
 | `dispatcharr_reliability_channel_guide_assigned{channel_uuid}` | 1 if guide data is assigned. |
-| `dispatcharr_reliability_channel_guide_programs{channel_uuid,guide_source}` | Guide programs not yet ended within `GUIDE_DAYS`. |
+| `dispatcharr_reliability_channel_guide_reach_hours{channel_uuid,guide_source}` | Guide Reach: hours from now to the end of the Channel's last program, up to `GUIDE_REACH_DAYS` × 24. 0 for a Channel whose Guide Source has nothing still to come. Dispatcharr's synthetic programs (`id` starting `dummy-`) do not count. Only Channels with guide data. |
 | `dispatcharr_reliability_live_program{channel_uuid,title}` | The live program airing now, by the guide. |
 | `dispatcharr_reliability_provider_status{provider,status}` | 1 for the Provider's current M3U refresh status. |
 | `dispatcharr_reliability_provider_streams{provider}` | Streams the Provider lists. |
@@ -85,6 +88,8 @@ connection errors by Provider) or scheduled reliability reports.
 | `dispatcharr_reliability_events_dropped_total{reason}` | Deliveries not counted: `unauthorized`, `unknown_event`, `malformed`. |
 | `dispatcharr_reliability_last_report_timestamp_seconds` | When the last report was sent. |
 | `dispatcharr_reliability_last_report_success` | 1 if the last attempt succeeded. |
+| `process_resident_memory_bytes` | The process's resident memory (Linux only). |
+| `process_resident_memory_max_bytes` | Its highest resident memory since it started (Linux only). A refresh is shorter than a scrape interval, so size the memory limit from this one. |
 
 Each event counts against the party it blames:
 - `channel_failover` and `stream_switch`: the Provider switched *away from* (`previous_provider_name`).
@@ -135,6 +140,7 @@ that sums the same rules shows the same figures.
 | `provider:dispatcharr_streams:count{provider}` | Streams the Provider lists. |
 | `provider:dispatcharr_expiry_timestamp_seconds:min{provider}` | The Provider's earliest subscription expiry. |
 | `guide_source:dispatcharr_refresh_error:bool{guide_source}` | 1 while the Guide Source is in error. |
+| `guide_source:dispatcharr_guide_reach_hours:median{guide_source}` | The Guide Source's typical reach: the median Guide Reach of its Channels, event Channels aside, that have a reach above zero. |
 
 ## The report
 
@@ -155,7 +161,8 @@ Sections, in order:
      as watched.
    - Moving between those Channels counts as a manual switch.
    - Titles that don't match stay separate Events.
-4. **Guide Sources:** status, hours in error, worst staleness, and how many of its Channels have upcoming programs.
+4. **Guide Sources:** status, hours in error, worst staleness, how many of its Channels have a Guide Reach above
+   zero, and its lowest typical reach in the week against its Norm (the mean over the 4 weeks before).
 5. **Worklist:** at most `WORKLIST_MAX` actions, ranked by the watched minutes they affect:
    - expiry, and minutes at the connection limit
    - reordering the Sources of a Channel that played its second Source more, or more healthily, than its first
@@ -163,6 +170,7 @@ Sections, in order:
    - Events below `EVENT_HEALTHY_MIN`
    - watched Single-Provider Channels, Unsourced Channels, and Channels without guide data
    - Guide Sources in error
+   - Guide Sources whose lowest typical reach in the week was a day or more below its Norm
 
    A Guide Source's impact is the minutes watched on its Channels. An Unsourced Channel cannot be watched, so it
    ranks as `LOW_VIEWING_HOURS` of viewing. Event Channels are exempt from the Unsourced, Single-Provider and guide
@@ -187,6 +195,18 @@ python -m dispatcharr_reliability report --format data --week-ending 2026-11-30 
 python -m dispatcharr_reliability report --send       # send last week's report now
 ```
 
+## Memory
+
+A refresh holds one window of the guide, one chunk of a response and the figures it keeps per Channel, so its memory
+follows the number of Channels rather than the size of the guide. The guide is read in 6-hour windows of
+`/api/epg/grid/`, and the guide-data list is read one row at a time. Each window and each page of streams is reduced
+before the next is read. Between refreshes it keeps only the rendered metrics and, for each guide data a Channel
+uses, its Guide Source and when its last program ends.
+
+Measured from `process_resident_memory_max_bytes`, the image peaked under 40 MB over repeated guide reads against a
+stand-in API with a large guide: 800 Channels, a program every 15 minutes (9 MB per window), 200,000 guide-data rows and
+20,000 streams. A memory limit of `64M` holds for a guide of that size.
+
 ## Healthcheck
 
 `healthcheck` exits 0 when the process answers on its own `/healthz`, which never calls an upstream. The image
@@ -206,11 +226,12 @@ healthcheck:
 The component reads these endpoints, all at standard level, as verified against Dispatcharr 0.34.1:
 - `/api/channels/channels/`: `uuid`, `streams`, `auto_created`, `effective_*`
 - `/api/channels/groups/`
-- `/api/channels/streams/?page_size=1000&page=N`: `m3u_account`
+- `/api/channels/streams/?page_size=1000&page=N`: `id`, `m3u_account`
 - `/api/m3u/accounts/`: `status`, `earliest_expiration`
 - `/api/epg/sources/`: `status`, `updated_at`
 - `/api/epg/epgdata/`: `epg_source`, `tvg_id`
-- `/api/epg/grid/?days=N`: programs from the previous hour to `GUIDE_DAYS` ahead, keyed by `tvg_id`, with `is_live`
+- `/api/epg/grid/?start=…&end=…`: the programs overlapping that window, keyed by `tvg_id`, with `id`, `end_time` and
+  `is_live`; synthetic ones have an `id` starting `dummy-`
 
 Dispatcharr deletes an auto-created Channel once its Provider drops the Source. Prometheus keeps the Channel's series
 from while it existed, which is how the report still names it.

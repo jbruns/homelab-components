@@ -12,10 +12,11 @@ import time
 import urllib.error
 import urllib.request
 import uuid
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
-from dispatcharr_reliability.inventory import BUILTIN_ACCOUNT, DispatcharrApi, snapshot
+from dispatcharr_reliability.inventory import BUILTIN_ACCOUNT, DUMMY_PREFIX, DispatcharrApi, snapshot
 
 ADMIN = {"username": "contract-admin", "password": "contract-admin-pass-1", "email": ""}
 _seeded = {}
@@ -71,7 +72,7 @@ def test_the_api_key_belongs_to_a_standard_user(upstream):
 @pytest.mark.contract
 def test_a_standard_user_reads_every_endpoint_the_inventory_needs(upstream):
     dispatcharr = upstream("dispatcharr")
-    inventory = snapshot(DispatcharrApi(dispatcharr.url, seeded(dispatcharr), 30), set())
+    inventory, _ = snapshot(DispatcharrApi(dispatcharr.url, seeded(dispatcharr), 30), set())
     channels = {c.name: c for c in inventory.channels}
     one = channels["Contract One"]
     assert (one.sources, one.providers, one.other_sources, one.event) == (1, 0, 1, False)
@@ -95,10 +96,25 @@ def test_the_guide_endpoints_answer_with_the_fields_used(upstream):
     key = seeded(dispatcharr)
     assert isinstance(call(dispatcharr.url, "/api/epg/sources/", key=key), list)
     assert isinstance(call(dispatcharr.url, "/api/epg/epgdata/", key=key), list)
-    assert "data" in call(dispatcharr.url, "/api/epg/grid/?days=3", key=key)
-    with pytest.raises(urllib.error.HTTPError) as refused:  # it reads `days`: a bad one is refused, not ignored
-        call(dispatcharr.url, "/api/epg/grid/?days=soon", key=key)
+    with pytest.raises(urllib.error.HTTPError) as refused:  # it reads `start`: a bad one is refused, not ignored
+        call(dispatcharr.url, "/api/epg/grid/?start=soon&end=2026-12-01T06:00:00Z", key=key)
     assert refused.value.code == 400
+
+
+@pytest.mark.contract
+def test_the_grid_answers_a_window_with_synthetic_programs_for_a_channel_without_a_guide(upstream):
+    dispatcharr = upstream("dispatcharr")
+    key = seeded(dispatcharr)
+    start = datetime.now(UTC).replace(microsecond=0)
+    window = f"start={start:%Y-%m-%dT%H:%M:%SZ}&end={start + timedelta(hours=6):%Y-%m-%dT%H:%M:%SZ}"
+    programs = call(dispatcharr.url, f"/api/epg/grid/?{window}", key=key)["data"]
+    # Contract One has no guide data, so all it gets are Dispatcharr's own, which Guide Reach must not count.
+    assert programs and all(str(p["id"]).startswith(DUMMY_PREFIX) for p in programs)
+    assert {"id", "tvg_id", "start_time", "end_time", "title", "is_live"} <= set(programs[0])
+    for p in programs:
+        ends = datetime.fromisoformat(p["end_time"].replace("Z", "+00:00"))
+        begins = datetime.fromisoformat(p["start_time"].replace("Z", "+00:00"))
+        assert ends > start and begins < start + timedelta(hours=6)  # those overlapping the window
 
 
 @pytest.mark.contract

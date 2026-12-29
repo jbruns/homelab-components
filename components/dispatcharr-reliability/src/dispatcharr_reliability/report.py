@@ -34,15 +34,18 @@ CHANNEL_OTHER_SOURCES = "dispatcharr_reliability_channel_other_sources"
 LIVE_PROGRAM = "dispatcharr_reliability_live_program"
 CHANNEL_SOURCES = "dispatcharr_reliability_channel_sources"
 CHANNEL_GUIDE_ASSIGNED = "dispatcharr_reliability_channel_guide_assigned"
-CHANNEL_GUIDE_PROGRAMS = "dispatcharr_reliability_channel_guide_programs"
+CHANNEL_GUIDE_REACH = "dispatcharr_reliability_channel_guide_reach_hours"
 GUIDE_STATUS = "dispatcharr_reliability_guide_source_status"
 GUIDE_ERROR = "guide_source:dispatcharr_refresh_error:bool"
 GUIDE_UPDATED = "dispatcharr_reliability_guide_source_updated_timestamp_seconds"
+GUIDE_REACH = "guide_source:dispatcharr_guide_reach_hours:median"
 DAY = 86400
 
 MINUTE = 60
 BASELINE_STEP = 300
 BASELINE_WEEKS = 4
+# A Guide Source whose typical reach fell this many hours below its Norm goes on the worklist.
+GUIDE_REACH_DROP_HOURS = 24
 CONNECT_FAILURES = ("connection_failed", "connection_exception")
 
 
@@ -387,13 +390,16 @@ def guide_sources(prom, start, end):
         staleness[lbl.get("guide_source")] = max((t - v for t, v in points), default=0) / 3600
     events_now = {u for u, lbl in _channel_info(prom, end).items() if lbl.get("event") == "1"}
     channels, covered = {}, {}
-    for lbl, programs in _latest(prom, CHANNEL_GUIDE_PROGRAMS, end):
+    for lbl, reach in _latest(prom, CHANNEL_GUIDE_REACH, end):
         if lbl.get("channel_uuid") in events_now:
             continue
         name = lbl.get("guide_source", "")
         channels[name] = channels.get(name, 0) + 1
-        covered[name] = covered.get(name, 0) + (1 if programs > 0 else 0)
-    names = sorted(set(status) | set(errors) | set(staleness) | set(channels))
+        covered[name] = covered.get(name, 0) + (1 if reach > 0 else 0)
+    # The week's lowest typical reach, against its Norm: the mean over the 4 weeks before.
+    low = _by_source(prom.query(f"min_over_time({GUIDE_REACH}[{week}s:{BASELINE_STEP}s])", end))
+    norm = _by_source(prom.query(f"avg_over_time({GUIDE_REACH}[{BASELINE_WEEKS * week}s:{BASELINE_STEP}s])", start))
+    names = sorted(set(status) | set(errors) | set(staleness) | set(channels) | set(low))
     return (
         [
             {
@@ -404,12 +410,18 @@ def guide_sources(prom, start, end):
                 "channels": channels.get(name, 0),
                 "covered": covered.get(name, 0),
                 "coverage": _share(covered.get(name, 0), channels.get(name, 0)),
+                "reach_hours": round(low[name], 1) if name in low else None,
+                "reach_norm_hours": round(norm[name], 1) if name in norm else None,
             }
             for name in names
         ]
         if week
         else []
     )
+
+
+def _by_source(rows):
+    return {labels.get("guide_source", ""): value for labels, value in rows}
 
 
 def _channel_info(prom, at, window=DAY):
@@ -425,6 +437,7 @@ RULE_ORDER = (
     "unsourced",
     "no_guide",
     "guide_error",
+    "guide_reach",
 )
 
 
@@ -458,7 +471,7 @@ def worklist(prom, start, end, data, settings):
     providers_n = _by_channel(prom, CHANNEL_PROVIDERS, end)
     others = _by_channel(prom, CHANNEL_OTHER_SOURCES, end)
     assigned = _by_channel(prom, CHANNEL_GUIDE_ASSIGNED, end)
-    programs = _by_channel(prom, CHANNEL_GUIDE_PROGRAMS, end)
+    reach = _by_channel(prom, CHANNEL_GUIDE_REACH, end)
     watched = _by(_sum_minutes(prom, WATCHED, start, end), "channel_uuid")
     watched_provider = {}
     for labels, minutes in _sum_minutes(prom, WATCHED, start, end).items():
@@ -525,10 +538,10 @@ def worklist(prom, start, end, data, settings):
             add(
                 "unsourced", name[uuid], settings.low_viewing_hours * 60, f"Add a Source to {name[uuid]}, or delete it."
             )
-        if not assigned.get(uuid) or not programs.get(uuid):
+        if not assigned.get(uuid) or not reach.get(uuid):
             add("no_guide", name[uuid], minutes, f"Fix the guide data for {name[uuid]}.")
     watched_by_guide = Counter()
-    for labels, _ in _latest(prom, CHANNEL_GUIDE_PROGRAMS, end):
+    for labels, _ in _latest(prom, CHANNEL_GUIDE_REACH, end):
         watched_by_guide[labels.get("guide_source", "")] += watched.get(labels.get("channel_uuid"), 0)
     for g in data["guide_sources"]:
         if g["error_minutes"] > settings.guide_error_hours * 60:
@@ -537,6 +550,15 @@ def worklist(prom, start, end, data, settings):
                 g["name"],
                 watched_by_guide[g["name"]],
                 f"Fix Guide Source {g['name']}: in error for {g['error_minutes'] / 60:.0f} h this week.",
+            )
+        low, norm = g["reach_hours"], g["reach_norm_hours"]
+        if low is not None and norm is not None and norm - low >= GUIDE_REACH_DROP_HOURS:
+            add(
+                "guide_reach",
+                g["name"],
+                watched_by_guide[g["name"]],
+                f"Check Guide Source {g['name']}: its guide reached only {low:.0f} h ahead this week, against a Norm "
+                f"of {norm:.0f} h.",
             )
 
     items.sort(key=lambda i: (-i["impact"], RULE_ORDER.index(i["rule"]), i["subject"]))
